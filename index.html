@@ -11,7 +11,7 @@
 
 <script>
 window.__AFRIPAY_VERSION = '2.9.2';
-console.log('%c🏷️ Admin Dashboard v2.9.2 — broadcast dropdown + working approvals',
+console.log('%c🏷️ Admin Dashboard v2.9.2 — broadcast dropdown + working approvals + fixed chat',
     'background:#0f2b3d;color:#FFD966;padding:4px 10px;border-radius:4px;font-weight:bold;font-size:13px');
 </script>
 
@@ -782,6 +782,9 @@ const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBh
 let sb = null;
 let TX_LAST_ERROR = null;
 
+/* ============================================================
+   SDK loading + timeout helpers
+   ============================================================ */
 function loadScriptTag(src, ms) {
     return new Promise(function (resolve, reject) {
         var s = document.createElement('script');
@@ -818,23 +821,28 @@ function withTimeout(promise, ms, label) {
 function sbTimeout(promise, ms, label) { return withTimeout(promise, ms, label); }
 function markBootComplete() { if (window.__afripayBoot) window.__afripayBoot.ok = true; }
 
-/* Robust insert: strips unknown columns and retries until success or a real error surfaces */
+/* ============================================================
+   robustInsert (FIXED) – handles both camelCase and snake_case
+   ============================================================ */
 async function robustInsert(table, payload) {
     if (!sb) throw new Error('Supabase not configured');
     let p = Object.assign({}, payload || {});
     delete p.id;
     let lastErr = null;
-    for (let attempt = 0; attempt < 10; attempt++) {
-        const { data, error } = await sb.from(table).insert(p).select().single();
-        if (!error) return data;
+    for (let attempt = 0; attempt < 15; attempt++) {
+        const { error } = await sb.from(table).insert(p);
+        if (!error) return true;
         lastErr = error;
         const msg = String(error.message || '');
+        
+        // FIXED REGEX: Now catches uppercase letters like 'mobileMoney' or 'isAgent'
         const colMatch =
-            msg.match(/column\s+"?([a-z_0-9]+)"?\s+of\s+relation/i) ||
-            msg.match(/could\s+not\s+find\s+the\s+'?([a-z_0-9]+)'?\s+column/i) ||
-            msg.match(/column\s+"?([a-z_0-9]+)"?\s+does\s+not\s+exist/i);
+            msg.match(/column\s+"?([a-zA-Z_0-9]+)"?\s+of\s+relation/i) ||
+            msg.match(/could\s+not\s+find\s+the\s+'?([a-zA-Z_0-9]+)'?\s+column/i) ||
+            msg.match(/column\s+"?([a-zA-Z_0-9]+)"?\s+does\s+not\s+exist/i);
+            
         if (colMatch && colMatch[1] && Object.prototype.hasOwnProperty.call(p, colMatch[1])) {
-            console.warn(`robustInsert(${table}): stripping unknown column "${colMatch[1]}" and retrying…`);
+            console.warn(`robustInsert(${table}): dropping unknown column "${colMatch[1]}"`);
             delete p[colMatch[1]];
             continue;
         }
@@ -904,6 +912,20 @@ const shortDate = iso => {
 };
 const logError = (where, e) => console.error(`❌ ${where}:`, { message: e?.message, details: e?.details, hint: e?.hint, code: e?.code });
 
+function _chatCols(m) {
+    return {
+        id:        m.id,
+        sender:    m.sender_name || m.sender || m.from_name || m.from || '—',
+        time:      m.created_at || m.timestamp,
+        text:      m.message != null ? String(m.message)
+                 : m.body    != null ? String(m.body)
+                 : m.text    != null ? String(m.text)
+                 : '(empty)',
+        fromAdmin: m.from_admin === true || m.role === 'admin' ||
+                   m.sender === 'admin' || m.sender_name === 'Admin'
+    };
+}
+
 function showToast(msg, type = 'info', dur = 2800) {
     const el = $('toast');
     if (!el) return;
@@ -964,6 +986,9 @@ function isPendingApproval(type, rec) {
     return false;
 }
 
+/* ============================================================
+   Suspend / Restore / Delete plumbing
+   ============================================================ */
 async function writeSuspendedFlag(table, id, suspend) {
     const attempts = [
         { col: 'suspended', val: !!suspend }, { col: 'is_suspended', val: !!suspend },
@@ -1137,6 +1162,143 @@ async function toggleSuspend(type, id, suspend) {
     }
 }
 
+/* ============================================================
+   Approve (FIXED) – drops unknown columns, retries until the
+   update succeeds or a real (non-column) error is raised.
+   ============================================================ */
+async function approveAccount(type, id) {
+    if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
+    const meta = ACCOUNT_TABLES[type];
+    if (!meta) { showToast('❌ Unknown account type', 'error'); return; }
+
+    const rec = getAccountList(type).find(r => String(r.id) === String(id));
+    if (!rec) { showToast('❌ Account not found', 'error'); return; }
+    const title = accountTitle(rec, type);
+
+    // Combined patch — unknown columns are dropped one by one on retry.
+    let patch = {
+        approved: true, is_approved: true,
+        is_active: true, active: true, status: 'active'
+    };
+    let lastErr = null;
+
+    for (let i = 0; i < 12; i++) {
+        try {
+            const { error } = await sb.from(meta.table).update(patch).eq('id', id);
+            if (!error) {
+                Object.assign(rec, patch);
+                renderAccountList(type);
+                updateKPIs();
+                showToast(`✅ Approved ${meta.label}: ${title}`, 'success', 3200);
+                touchLastUpdated();
+                return;
+            }
+            lastErr = error;
+            const msg = String(error.message || '');
+            const colMatch =
+                msg.match(/column\s+"?([a-z_0-9]+)"?\s+of\s+relation/i) ||
+                msg.match(/could\s+not\s+find\s+the\s+'?([a-z_0-9]+)'?\s+column/i) ||
+                msg.match(/column\s+"?([a-z_0-9]+)"?\s+does\s+not\s+exist/i);
+            if (colMatch && colMatch[1] && Object.prototype.hasOwnProperty.call(patch, colMatch[1])) {
+                console.warn(`approveAccount: dropping unknown column "${colMatch[1]}"`);
+                delete patch[colMatch[1]];
+                if (!Object.keys(patch).length) {
+                    lastErr = new Error('No supported approval column found on ' + meta.table);
+                    break;
+                }
+                continue;
+            }
+            break;
+        } catch (e) {
+            lastErr = e;
+            break;
+        }
+    }
+    logError('approveAccount', lastErr);
+    let msg = lastErr?.message || 'unknown error';
+    if (lastErr?.code === '42501') msg = 'RLS blocked the update for the anon role. Add a policy on "' + meta.table + '" or use a service-role key.';
+    if (lastErr?.code === '23502') msg = 'NOT NULL violation: ' + (lastErr.details || msg);
+    showToast('❌ Approve failed: ' + msg, 'error', 6500);
+}
+
+async function approvePendingItem(id) {
+    if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
+    const item = State.pendingItems.find(p => String(p.id) === String(id));
+    if (!item) { showToast('❌ Pending item not found', 'error'); return; }
+
+    const type  = normalizeType(item.type);
+    const table = { agent:'agents', business:'businesses', product:'products',
+                    service:'services', client:'clients' }[type];
+    if (!table) { showToast('❌ Unknown pending type: ' + type, 'error'); return; }
+
+    const data = asObj(item.data);
+    const row  = Object.assign({}, data);
+
+    // Map camelCase to snake_case AND delete the camelCase versions to prevent column errors
+    const mappings = {
+        businessName: 'business_name',
+        ownerName: 'owner_name',
+        mobileMoney: 'mobile_money',
+        businessType: 'business_type',
+        isAgent: 'is_agent',
+        countryCode: 'country_code'
+    };
+
+    for (const [camel, snake] of Object.entries(mappings)) {
+        if (row[camel] !== undefined) {
+            if (row[snake] === undefined) row[snake] = row[camel];
+            delete row[camel]; // This prevents the database error
+        }
+    }
+
+    try {
+        await robustInsert(table, row);
+
+        try {
+            await sb.from('pending_items')
+                .update({ status: 'approved', reviewed_at: new Date().toISOString() })
+                .eq('id', id);
+        } catch (e) { console.warn('pending_items update failed:', e.message); }
+
+        item.status = 'approved';
+        renderPending(val('searchPending'));
+
+        if (type === 'agent')    { State.agents     = await fetchAgents();     renderAgents(val('searchAgents')); }
+        if (type === 'business') { State.businesses = await fetchBusinesses(); renderBusinesses(val('searchBusinesses')); }
+        if (type === 'client')   { State.clients    = await fetchClients();    renderClients(val('searchClients')); }
+
+        updateKPIs(); touchLastUpdated();
+        showToast(`✅ Approved → ${table}`, 'success', 3200);
+    } catch (e) {
+        logError('approvePendingItem', e);
+        let msg = e?.message || 'unknown error';
+        if (e?.code === '42501') msg = `RLS denied INSERT on "${table}" for the anon role.`;
+        if (e?.code === '23502') msg = `NOT NULL violation on "${table}": ${e.details || msg}`;
+        if (e?.code === '23505') msg = `Duplicate row in "${table}": ${e.details || msg}`;
+        showToast('❌ Approve failed: ' + msg, 'error', 7000);
+    }
+}
+
+async function rejectPendingItem(id) {
+    if (!sb) return;
+    if (!confirm('Reject this pending item?')) return;
+    try {
+        await sb.from('pending_items')
+            .update({ status: 'rejected', reviewed_at: new Date().toISOString() })
+            .eq('id', id);
+        const p = State.pendingItems.find(x => String(x.id) === String(id));
+        if (p) p.status = 'rejected';
+        renderPending(val('searchPending'));
+        updateKPIs();
+        showToast('❌ Rejected', 'warn', 2600);
+    } catch (e) {
+        showToast('❌ Reject failed: ' + e.message, 'error', 4000);
+    }
+}
+
+/* ============================================================
+   Delete (account / record / agent-client)
+   ============================================================ */
 async function deleteAccount(type, id) {
     if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
     const rec = getAccountList(type).find(r => String(r.id) === String(id));
@@ -1262,7 +1424,9 @@ function normalizeType(t) {
     return map[s] || s;
 }
 
-/* ============ FETCHERS ============ */
+/* ============================================================
+   FETCHERS
+   ============================================================ */
 async function fetchTransactions() {
     TX_LAST_ERROR = null;
     if (!sb) { TX_LAST_ERROR = 'Supabase not configured'; return []; }
@@ -1314,9 +1478,7 @@ async function fetchChat() {
             6000, 'chat'
         );
         if (!error && Array.isArray(data)) return data;
-    } catch (e) {
-        console.warn('fetchChat (ordered) failed:', e && e.message);
-    }
+    } catch (e) { console.warn('fetchChat (ordered) failed:', e && e.message); }
     try {
         const { data, error } = await withTimeout(
             sb.from('chat_messages').select('*').limit(500),
@@ -1327,9 +1489,7 @@ async function fetchChat() {
                 return String(a.created_at || '').localeCompare(String(b.created_at || ''));
             });
         }
-    } catch (e2) {
-        console.warn('fetchChat (fallback) failed:', e2 && e2.message);
-    }
+    } catch (e2) { console.warn('fetchChat (fallback) failed:', e2 && e2.message); }
     return null;
 }
 async function fetchPendingItems() {
@@ -1408,6 +1568,9 @@ function setUserSourceInfo(source, count) {
     el.textContent = `🔎 Source: ${source} · ${count} row(s)`;
 }
 
+/* ============================================================
+   SHARED ROW ACTIONS
+   ============================================================ */
 function accountActionButtons(type, rec) {
     const id = safeId(rec.id);
     const suspended = isSuspended(rec);
@@ -1431,7 +1594,9 @@ function suspendedBadge(rec) {
     return `<span class="badge red">⏸ Suspended</span>`;
 }
 
-/* Renderers */
+/* ============================================================
+   RENDERERS
+   ============================================================ */
 function renderTransactions(filter = '') {
     const wrap = $('listTx'); if (!wrap) return;
     const q = safeLower(filter);
@@ -1853,1107 +2018,1083 @@ function renderChat() {
         if (id) { if (seen.has(id)) return false; seen.add(id); }
         return true;
     });
-    const html = dedup.slice(-100).map(function (m) {
+    wrap.innerHTML = dedup.slice(-100).map(function (m) {
         if (!m) return '';
-        let raw = '';
-        if (m.message != null && String(m.message).length > 0) raw = String(m.message);
-        else if (m.body != null && String(m.body).length > 0) raw = String(m.body);
-        else if (m.text != null && String(m.text).length > 0) raw = String(m.text);
-        else raw = '(empty)';
-
+        const c = _chatCols(m);
         let iconFor = null, bubbleColor = '';
-        if (raw.indexOf('[img]') === 0 || raw.indexOf('[image]') === 0) {
+        if (c.text.indexOf('[img]') === 0 || c.text.indexOf('[image]') === 0) {
             iconFor = '🖼️';
             bubbleColor = 'border-left-color:#8e44ad;background:#faf7fd;';
-        } else if (raw.indexOf('[audio]') === 0) {
+        } else if (c.text.indexOf('[audio]') === 0) {
             iconFor = '🎙️';
-            bubbleColor = 'border-left-color:#16a085;background:#f3faf8;';
-        } else if (raw.indexOf('[video]') === 0) {
-            iconFor = '📹';
-            bubbleColor = 'border-left-color:#e67e22;background:#fffaf3;';
+            bubbleColor = 'border-left-color:#c97e2a;background:#fdf9f2;';
         }
-        if (raw.length > 900) raw = raw.slice(0, 900) + '…';
-
-        return '<div class="chat-bubble" style="' + bubbleColor + '">'
-            + '<button class="chat-del-btn" onclick="deleteRecord(\'chat_messages\',\'' + safeId(m.id) + '\',\'Chat message\')" title="Delete">✕</button>'
-            + '<span class="cb-name">' + escapeHTML(m.sender_name || m.sender_key || 'Anonymous') + '</span>'
-            + '<span class="cb-time">' + shortDate(m.created_at) + '</span>'
-            + '<div class="cb-msg">' + (iconFor ? iconFor + ' ' : '') + escapeHTML(raw) + '</div>'
-            + '</div>';
+        const time = c.time ? shortDate(c.time) : '';
+        return `<div class="chat-bubble" style="${bubbleColor}${c.fromAdmin ? 'align-self:flex-end;border-left-color:#27ae60;background:#eafaf0;' : ''}">
+            <button class="chat-del-btn" data-chat-id="${safeId(m.id)}" title="Delete">✕</button>
+            <div class="cb-name">${iconFor ? escapeHTML(iconFor) + ' ' : ''}${escapeHTML(c.sender)}<span class="cb-time">${escapeHTML(time)}</span></div>
+            <div class="cb-msg">${escapeHTML(c.text)}</div>
+        </div>`;
     }).join('');
-    wrap.innerHTML = html || `<div class="empty-state"><div class="em-icon">💬</div>Waiting for messages…</div>`;
+    wrap.querySelectorAll('.chat-del-btn').forEach(btn => {
+        btn.addEventListener('click', function (e) {
+            e.stopPropagation();
+            const id = btn.dataset.chatId;
+            if (id) deleteRecord('chat_messages', id, 'Chat message');
+        });
+    });
     wrap.scrollTop = wrap.scrollHeight;
 }
 
-function openModal(title, bodyHTML, actionsHTML = '') {
-    $('modalTitle').textContent = title;
-    $('modalBody').innerHTML = bodyHTML;
-    const act = $('modalActions');
-    if (actionsHTML) { act.innerHTML = actionsHTML; act.style.display = 'flex'; }
-    else { act.innerHTML = ''; act.style.display = 'none'; }
+/* ============================================================
+   KPIs
+   ============================================================ */
+function updateKPIs() {
+    const tx = State.transactions || [];
+    const confirmed = tx.filter(t => {
+        const s = safeLower(t.status);
+        return s === 'confirmed' || s === 'completed' || s === 'success';
+    }).length;
+    const volume = tx.reduce((s, t) => s + (parseFloat(t.total) || 0), 0);
+
+    const agents = State.agents || [];
+    const agentsApproved = agents.filter(a => a.approved === true || a.is_approved === true).length;
+
+    const complaints = State.complaints || [];
+    const complaintsPending = complaints.filter(c => safeLower(c.status || 'pending') === 'pending').length;
+
+    const paybacks = State.paybacks || [];
+    const paybackTotal = paybacks.reduce((s, p) => s + (parseFloat(p.agent_commission) || 0), 0);
+
+    const pending = (State.pendingItems || []).filter(p => (p.status || 'pending') === 'pending').length;
+    const pendingClients = (State.agentClients || []).filter(c => safeLower(c.status || 'pending') === 'pending').length;
+    const approvalsPending = pending + pendingClients;
+    const approvalsTotal = (State.pendingItems || []).length + (State.agentClients || []).length;
+
+    const allAccounts = [
+        ...(State.agents || []),
+        ...(State.businesses || []),
+        ...(State.clients || []),
+        ...(State.users || [])
+    ];
+    const suspended = allAccounts.filter(isSuspended).length;
+
+    const users = State.users || [];
+    const subs  = State.subscribers || [];
+
+    const setText = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+    setText('kpiTx', tx.length);
+    setText('kpiTxSub', `${confirmed} confirmed`);
+    setText('kpiVolume', fmtMoney(volume));
+    setText('kpiAgents', agents.length);
+    setText('kpiAgentsSub', `${agentsApproved} approved`);
+    setText('kpiComplaints', complaints.length);
+    setText('kpiComplaintsSub', `${complaintsPending} pending`);
+    setText('kpiPaybacks', paybacks.length);
+    setText('kpiPaybacksSub', `${fmtMoney(paybackTotal)} total`);
+    setText('kpiApprovals', approvalsTotal);
+    setText('kpiApprovalsSub', `${approvalsPending} pending items`);
+    setText('kpiSuspended', suspended);
+    setText('kpiSuspendedSub', `${allAccounts.length} accounts total`);
+    setText('kpiUsers', users.length);
+    setText('kpiUsersSub', `${users.length} registered`);
+    setText('kpiSubs', subs.length);
+
+    const approveCount = $('approveCount');
+    if (approveCount) approveCount.textContent = approvalsPending;
+    const approveBtn = $('approveHeaderBtn');
+    if (approveBtn) approveBtn.classList.toggle('has-activity', approvalsPending > 0);
+
+    const pendingAgents = (State.agents || []).filter(a => isPendingApproval('agents', a)).length;
+    const pendingBiz = (State.businesses || []).filter(b => isPendingApproval('businesses', b)).length;
+    const pendingClientsList = (State.clients || []).filter(c => isPendingApproval('clients', c)).length;
+    const pendingUsers = (State.users || []).filter(u => isPendingApproval('users', u)).length;
+
+    setBadge('badgeAgents', pendingAgents);
+    setBadge('badgeBusinesses', pendingBiz);
+    setBadge('badgeClients', pendingClientsList);
+    setBadge('badgeUsers', pendingUsers);
+    setBadge('badgeComplaints', complaintsPending);
+    setBadge('badgeApprovals', approvalsPending);
+}
+
+/* ============================================================
+   DETAIL MODAL
+   ============================================================ */
+function openDetailModal(title, items) {
+    const tEl = $('modalTitle'), bEl = $('modalBody'), aEl = $('modalActions');
+    if (!tEl || !bEl) return;
+    tEl.textContent = title;
+    bEl.innerHTML = items.map(it => `
+        <div class="detail-item ${it.class || ''} ${it.full ? 'full' : ''}">
+            <div class="di-label">${escapeHTML(it.label)}</div>
+            <div class="di-value">${it.html != null ? it.html : escapeHTML(String(it.value == null ? '' : it.value))}</div>
+        </div>
+    `).join('');
+    if (aEl) { aEl.style.display = 'none'; aEl.innerHTML = ''; }
     $('detailModal').classList.add('open');
 }
-function closeModal() {
-    $('detailModal').classList.remove('open');
-    $('modalActions').style.display = 'none'; $('modalActions').innerHTML = '';
-}
-function di(label, value, full = false, cls = '') {
-    return `<div class="detail-item ${full ? 'full' : ''} ${cls}">
-        <div class="di-label">${escapeHTML(label)}</div>
-        <div class="di-value">${escapeHTML(String(value ?? '—'))}</div>
-    </div>`;
-}
+function closeDetailModal() { $('detailModal').classList.remove('open'); }
 
 function showAccountDetail(type, id) {
     const rec = getAccountList(type).find(r => String(r.id) === String(id));
-    if (!rec) { showToast('❌ Account not found', 'error'); return; }
-    const meta = ACCOUNT_TABLES[type] || { label: 'Account', emoji: '📋' };
-    const suspended = isSuspended(rec);
-    const pending = isPendingApproval(type, rec);
-    let html = `<div class="detail-item full ${suspended ? 'danger' : (pending ? 'info' : 'info')}">
-        <div class="di-label">${suspended ? 'Suspended' : pending ? 'Pending Approval' : 'Active'}</div>
-        <div class="di-value">${suspended ? '⏸ Activity halted' : pending ? '⏳ Awaiting approval' : '✅ Full access'}</div>
-    </div>`;
-    if (suspended) {
-        const reason = rec.suspension_reason ? getReason(rec.suspension_reason) : null;
-        html += di('Violation Reason', reason ? `${reason.icon} ${reason.label}` : (rec.suspension_label || 'Not recorded'), true);
-        if (rec.suspension_notes) html += di('Notes', rec.suspension_notes, true);
+    if (!rec) return;
+    const meta = ACCOUNT_TABLES[type];
+    const items = [
+        { label: 'Type', value: `${meta.emoji} ${meta.label}` },
+        { label: 'ID', value: String(rec.id) },
+        { label: 'Title', value: accountTitle(rec, type) },
+        { label: 'Status', value: isSuspended(rec) ? '⏸ Suspended' : '✅ Active', class: isSuspended(rec) ? 'danger' : 'info' }
+    ];
+    if (rec.suspension_label) {
+        items.push({ label: 'Suspension Reason', value: rec.suspension_label, class: 'danger', full: true });
+        if (rec.suspension_notes) items.push({ label: 'Notes', value: rec.suspension_notes, class: 'danger', full: true });
+        if (rec.suspended_at) items.push({ label: 'Suspended At', value: fmtDate(rec.suspended_at), class: 'danger', full: true });
     }
+    const skip = ['id', 'suspension_reason', 'suspension_label', 'suspension_notes', 'suspended_at', 'suspended_by'];
     Object.keys(rec).forEach(k => {
-        if (k.startsWith('_') || k === 'suspension_notes') return;
-        let v = rec[k];
-        if (v && typeof v === 'object') v = JSON.stringify(v);
-        if (k === 'password' || k === 'pin') v = v ? '••••••' : '—';
-        html += di(k, (v === null || v === undefined || v === '') ? '—' : v, String(v ?? '').length > 45);
+        if (skip.includes(k)) return;
+        const v = rec[k];
+        if (v == null || v === '') return;
+        if (typeof v === 'object') { try { items.push({ label: k, value: JSON.stringify(v) }); } catch (e) {} return; }
+        items.push({ label: k, value: String(v) });
     });
-    const sid = safeId(id);
-    const actions = `
-        ${type === 'businesses' ? `<button class="btn-mini purple" onclick="closeModal(); setTimeout(()=>openEditBiz('${sid}'),120);">✏️ Edit Biz</button>` : ''}
-        ${pending ? `<button class="btn-mini green" onclick="closeModal(); setTimeout(()=>approveAccount('${type}','${sid}'),120);">✅ Approve</button>` : ''}
-        <button class="btn-mini purple" onclick="closeModal(); setTimeout(()=>openDirectChat('${type}','${sid}'),120);">💬 Chat</button>
-        ${suspended
-            ? `<button class="btn-mini green" onclick="toggleSuspend('${type}','${sid}',false); closeModal();">▶️ Restore</button>`
-            : `<button class="btn-mini orange" onclick="closeModal(); setTimeout(()=>toggleSuspend('${type}','${sid}',true),120);">⏸️ Suspend</button>`}
-        <button class="btn-mini red" onclick="closeModal(); setTimeout(()=>deleteAccount('${type}','${sid}'),120);">🗑️ Delete</button>
-    `;
-    openModal(`${meta.emoji} ${meta.label} Details`, html, actions);
+    openDetailModal(`${meta.emoji} ${meta.label} Details`, items);
 }
 
 function showTxDetail(id) {
-    const t = (State.transactions || []).find(x => String(x.id) === String(id));
+    const t = State.transactions.find(x => String(x.id) === String(id));
     if (!t) return;
-    const html = `
-        ${di('TX ID', t.tx_id)} ${di('Provider TX ID', t.provider_tx_id)}
-        ${di('Transfer Code', t.transfer_code)} ${di('Status', t.status || 'confirmed')}
-        ${di('Mode', t.mode)} ${di('Currency', t.currency)}
-        ${di('Sender', `${t.sender_name || '—'} (${t.sender_phone || '—'})`, true)}
-        ${di('Agent', t.agent_name)} ${di('Agent Phone', t.agent_phone)}
-        ${di('Base Amount', fmtMoney(t.amount))} ${di('Charge', fmtMoney(t.charge))}
-        ${di('GST', fmtMoney(t.gst))} ${di('Total', fmtMoney(t.total))}
-        ${di('Created At', fmtDate(t.created_at), true)}
-    `;
-    openModal('💳 Transaction Details', html,
-        `<button class="btn-mini red" onclick="deleteRecord('transactions','${safeId(t.id)}','Transaction'); closeModal();">🗑️ Delete</button>`);
+    const items = Object.keys(t).map(k => {
+        const v = t[k];
+        if (v == null || v === '') return null;
+        const label = k.replace(/_/g, ' ');
+        const display = typeof v === 'object' ? JSON.stringify(v) : String(v);
+        return { label, value: display };
+    }).filter(Boolean);
+    openDetailModal(`💳 Transaction ${t.tx_id || ''}`, items);
 }
+
 function showComplaintDetail(id) {
-    const c = (State.complaints || []).find(x => String(x.id) === String(id));
+    const c = State.complaints.find(x => String(x.id) === String(id));
     if (!c) return;
-    openModal('🚨 Complaint', `
-        ${di('Category', c.category, true)} ${di('Status', c.status || 'pending')}
-        ${di('Name', c.name)} ${di('Phone', c.phone)}
-        ${di('Submitted', fmtDate(c.created_at))} ${di('Details', c.details, true)}
-    `, `<button class="btn-mini red" onclick="deleteRecord('complaints','${safeId(c.id)}','Complaint'); closeModal();">🗑️ Delete</button>`);
+    const items = Object.keys(c).map(k => {
+        const v = c[k];
+        if (v == null || v === '') return null;
+        return { label: k.replace(/_/g, ' '), value: typeof v === 'object' ? JSON.stringify(v) : String(v) };
+    }).filter(Boolean);
+    openDetailModal('🚨 Complaint', items);
 }
-function showPaybackDetail(id) {
-    const p = (State.paybacks || []).find(x => String(x.id) === String(id));
-    if (!p) return;
-    openModal('💰 PayBack Details', `
-        ${di('Agent Business', p.agent_business_name, true)}
-        ${di('Agent Name', p.agent_name)} ${di('Nationality', p.agent_nationality)}
-        ${di('Provider TX ID', p.provider_tx_id, true)}
-        ${di('Cashed Out', fmtMoney(p.cashed_out_amount))} ${di('Commission', fmtMoney(p.agent_commission))}
-        ${di('Created At', fmtDate(p.created_at), true)}
-    `, `<button class="btn-mini red" onclick="deleteRecord('paybacks','${safeId(p.id)}','PayBack'); closeModal();">🗑️ Delete</button>`);
-}
+
 function showPendingDetail(id) {
-    const p = (State.pendingItems || []).find(x => String(x.id) === String(id));
+    const p = State.pendingItems.find(x => String(x.id) === String(id));
     if (!p) return;
     const d = asObj(p.data);
-    let html = di('Type', normalizeType(p.type), true);
-    html += di('Status', p.status || 'pending') + di('Submitted By', p.submitted_by || '—');
-    html += di('Country', p.country || '—') + di('Submitted', fmtDate(p.submitted_at || p.created_at));
+    const items = [
+        { label: 'Type', value: p.type || '—' },
+        { label: 'Status', value: p.status || 'pending' },
+        { label: 'Submitted By', value: p.submitted_by || '—' },
+        { label: 'Submitted At', value: fmtDate(p.submitted_at || p.created_at) }
+    ];
     Object.keys(d).forEach(k => {
-        let v = d[k];
-        if (v && typeof v === 'object') v = JSON.stringify(v);
-        html += di(k, v ?? '—', String(v ?? '').length > 45);
+        const v = d[k];
+        if (v == null || v === '') return;
+        items.push({ label: k, value: typeof v === 'object' ? JSON.stringify(v) : String(v) });
     });
-    const actions = (p.status || 'pending') === 'pending'
-        ? `<button class="btn-mini green" onclick="approvePendingItem('${safeId(p.id)}'); closeModal();">✅ Approve</button>
-           <button class="btn-mini red" onclick="rejectPendingItem('${safeId(p.id)}'); closeModal();">❌ Reject</button>`
-        : '';
-    openModal('📄 Pending Item', html, actions);
+    openDetailModal('📋 Pending Item', items);
 }
 
-/* =================================================================
-   APPROVAL WORKFLOWS — these write to Supabase + live tables
-   ================================================================= */
+function showPaybackDetail(id) {
+    const p = State.paybacks.find(x => String(x.id) === String(id));
+    if (!p) return;
+    const items = Object.keys(p).map(k => {
+        const v = p[k];
+        if (v == null || v === '') return null;
+        return { label: k.replace(/_/g, ' '), value: typeof v === 'object' ? JSON.stringify(v) : String(v) };
+    }).filter(Boolean);
+    openDetailModal('💰 PayBack', items);
+}
 
-/* Approve an EXISTING row (agents/businesses/clients) that is currently pending */
-async function approveAccount(type, id) {
+function showViolationLog() {
+    const all = [
+        ...(State.agents || []).filter(isSuspended).map(r => ({ type: 'Agent', r })),
+        ...(State.businesses || []).filter(isSuspended).map(r => ({ type: 'Business', r })),
+        ...(State.clients || []).filter(isSuspended).map(r => ({ type: 'Client', r })),
+        ...(State.users || []).filter(isSuspended).map(r => ({ type: 'User', r }))
+    ];
+    if (!all.length) {
+        showToast('No violations logged', 'info');
+        return;
+    }
+    const html = all.map(({ type, r }) => {
+        const reason = getReason(r.suspension_reason);
+        const listKey = type.toLowerCase() + 's';
+        return `<div class="susp-history-item">
+            <strong>${escapeHTML(type)}:</strong> ${escapeHTML(accountTitle(r, listKey))}
+            ${reason.label ? `— ${escapeHTML(reason.icon)} ${escapeHTML(reason.label)}` : ''}
+            ${r.suspension_notes ? `<div class="sh-meta">${escapeHTML(r.suspension_notes)}</div>` : ''}
+            ${r.suspended_at ? `<div class="sh-meta">${fmtDate(r.suspended_at)}</div>` : ''}
+        </div>`;
+    }).join('');
+    openDetailModal('📋 Violation Log', [{ label: 'Suspended Accounts', html, full: true }]);
+}
+
+/* ============================================================
+   COMPLAINT + CLIENT QUEUE actions
+   ============================================================ */
+async function changeComplaintStatus(id, status) {
+    if (!sb) return;
+    try {
+        const { error } = await sb.from('complaints').update({ status }).eq('id', id);
+        if (error) throw error;
+        const c = State.complaints.find(x => String(x.id) === String(id));
+        if (c) c.status = status;
+        renderComplaints(val('searchComplaints'));
+        updateKPIs();
+        showToast(`Status → ${status}`, 'success', 2000);
+    } catch (e) {
+        showToast('❌ Update failed: ' + e.message, 'error', 4000);
+    }
+}
+
+async function approveClient(id) {
+    if (!sb) return;
+    const c = State.agentClients.find(x => String(x.id) === String(id));
+    if (!c) return;
+    try {
+        await sb.from('agent_clients').update({ status: 'approved' }).eq('id', id);
+        const clientRow = {
+            name: c.name, phone: c.phone, city: c.city, agent_id: c.agent_id, status: 'active'
+        };
+        await robustInsert('clients', clientRow);
+        c.status = 'approved';
+        renderAgentClients(val('searchAgentClients'));
+        State.clients = await fetchClients();
+        renderClients(val('searchClients'));
+        updateKPIs();
+        showToast('✅ Client approved', 'success', 3000);
+    } catch (e) {
+        logError('approveClient', e);
+        let msg = e?.message || 'unknown error';
+        if (e?.code === '42501') msg = 'RLS denied INSERT on clients for the anon role.';
+        showToast('❌ Approve failed: ' + msg, 'error', 5500);
+    }
+}
+
+async function rejectClient(id) {
+    if (!sb) return;
+    if (!confirm('Reject this client?')) return;
+    try {
+        await sb.from('agent_clients').update({ status: 'rejected' }).eq('id', id);
+        const c = State.agentClients.find(x => String(x.id) === String(id));
+        if (c) c.status = 'rejected';
+        renderAgentClients(val('searchAgentClients'));
+        showToast('❌ Client rejected', 'warn', 2600);
+    } catch (e) {
+        showToast('❌ Reject failed: ' + e.message, 'error', 4000);
+    }
+}
+
+/* ============================================================
+   EDIT BIZ (modal + product editor)
+   ============================================================ */
+let _editBizCtx = null;
+
+function showEditBizError(msg) {
+    const el = $('editBizError');
+    if (!el) return;
+    el.textContent = msg;
+    el.style.display = 'block';
+}
+
+function renderProductRow(p, idx) {
+    const name = p.name || p.title || '';
+    const price = p.price || p.amount || '';
+    const cur = p.currency || 'SLL';
+    return `<div class="pe-row" data-idx="${idx}">
+        <input type="text" class="pe-name" placeholder="Product name" value="${escapeHTML(name)}" />
+        <input type="number" class="pe-price" placeholder="0.00" step="0.01" value="${escapeHTML(String(price))}" />
+        <select class="pe-cur">
+            <option value="SLL" ${cur==='SLL'?'selected':''}>SLL</option>
+            <option value="GNF" ${cur==='GNF'?'selected':''}>GNF</option>
+            <option value="USD" ${cur==='USD'?'selected':''}>USD</option>
+        </select>
+        <button class="pe-del" type="button">✕</button>
+    </div>`;
+}
+
+function renderProductEditor(products) {
+    const list = $('ebProductsList');
+    if (!list) return;
+    if (!products || !products.length) {
+        list.innerHTML = `<div class="pe-empty">No products yet — click ➕ Add Item</div>`;
+        return;
+    }
+    list.innerHTML = products.map((p, i) => renderProductRow(p, i)).join('');
+    list.querySelectorAll('.pe-del').forEach(btn => {
+        btn.addEventListener('click', () => {
+            btn.closest('.pe-row').remove();
+            if (!list.querySelectorAll('.pe-row').length) {
+                list.innerHTML = `<div class="pe-empty">No products yet — click ➕ Add Item</div>`;
+            }
+        });
+    });
+}
+
+function collectProducts() {
+    const rows = document.querySelectorAll('#ebProductsList .pe-row');
+    return Array.from(rows).map(row => ({
+        name: row.querySelector('.pe-name').value.trim(),
+        price: parseFloat(row.querySelector('.pe-price').value) || 0,
+        currency: row.querySelector('.pe-cur').value
+    })).filter(p => p.name);
+}
+
+function openEditBiz(id) {
+    if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
+    const b = (State.businesses || []).find(x => String(x.id) === String(id));
+    if (!b) { showToast('❌ Business not found', 'error'); return; }
+    _editBizCtx = { id: String(id), original: b };
+
+    $('editBizError').style.display = 'none';
+    $('editBizError').textContent = '';
+    $('editBizModalTitle').textContent = '✏️ Edit Business · ' + (b.name || b.business_name || '');
+
+    $('ebName').value = b.name || b.business_name || '';
+    $('ebContact').value = b.contact || '';
+    $('ebMobileMoney').value = b.mobile_money || '';
+    $('ebType').value = b.type || b.business_type || 'Other';
+    $('ebIcon').value = b.icon || '🏪';
+    $('ebCity').value = b.city || '';
+
+    const cs = $('ebCountry');
+    if (!cs.options.length) {
+        cs.innerHTML = COUNTRY_LIST.map(c => `<option value="${escapeHTML(c)}">${escapeHTML(c)}</option>`).join('');
+    }
+    cs.value = b.country || 'Sierra Leone';
+
+    $('ebAddress').value = b.address || '';
+    $('ebWebsite').value = b.website || '';
+    $('ebPin').value = b.pin || '';
+    $('ebOwnerName').value = b.owner_name || '';
+
+    let products = [];
+    if (Array.isArray(b.goods)) products = b.goods;
+    else if (Array.isArray(b.products)) products = b.products;
+    else if (typeof b.goods === 'string') {
+        try { const parsed = JSON.parse(b.goods); if (Array.isArray(parsed)) products = parsed; } catch (e) {}
+    }
+    renderProductEditor(products);
+
+    $('editBizModal').classList.add('open');
+}
+
+async function saveEditBiz() {
+    if (!sb || !_editBizCtx) return;
+    const btn = $('ebSave');
+    btn.disabled = true;
+    btn.textContent = '⏳ Saving…';
+
+    const name = ($('ebName').value || '').trim();
+    const contact = ($('ebContact').value || '').trim();
+    const city = ($('ebCity').value || '').trim();
+    if (!name || !contact || !city) {
+        showEditBizError('Name, contact, and city are required.');
+        btn.disabled = false; btn.textContent = '💾 Save Changes';
+        return;
+    }
+
+    const products = collectProducts();
+    const updates = {
+        name: name,
+        business_name: name,
+        contact: contact,
+        mobile_money: ($('ebMobileMoney').value || '').trim(),
+        type: $('ebType').value,
+        business_type: $('ebType').value,
+        icon: ($('ebIcon').value || '🏪').trim(),
+        city: city,
+        country: $('ebCountry').value,
+        address: ($('ebAddress').value || '').trim(),
+        website: ($('ebWebsite').value || '').trim(),
+        pin: ($('ebPin').value || '').trim(),
+        owner_name: ($('ebOwnerName').value || '').trim(),
+        goods: products
+    };
+
+    try {
+        let p = Object.assign({}, updates);
+        let lastErr = null;
+        for (let i = 0; i < 12; i++) {
+            const { error } = await sb.from('businesses').update(p).eq('id', _editBizCtx.id);
+            if (!error) {
+                const b = (State.businesses || []).find(x => String(x.id) === _editBizCtx.id);
+                if (b) Object.assign(b, p);
+                renderBusinesses(val('searchBusinesses'));
+                renderEditBiz(val('searchEditBiz'));
+                showToast('💾 Business saved', 'success', 3000);
+                $('editBizModal').classList.remove('open');
+                _editBizCtx = null;
+                touchLastUpdated();
+                btn.disabled = false; btn.textContent = '💾 Save Changes';
+                return;
+            }
+            lastErr = error;
+            const msg = String(error.message || '');
+            const m = msg.match(/column\s+"?([a-z_0-9]+)"?\s+(of relation|does not exist)/i)
+                || msg.match(/could\s+not\s+find\s+the\s+'?([a-z_0-9]+)'?\s+column/i);
+            if (m && m[1] && Object.prototype.hasOwnProperty.call(p, m[1])) {
+                delete p[m[1]];
+                continue;
+            }
+            throw error;
+        }
+        throw lastErr || new Error('Save failed');
+    } catch (e) {
+        logError('saveEditBiz', e);
+        let msg = e?.message || 'unknown error';
+        if (e?.code === '42501') msg = 'RLS blocked the update for the anon role.';
+        showEditBizError('Save failed: ' + msg);
+        btn.disabled = false; btn.textContent = '💾 Save Changes';
+    }
+}
+
+/* ============================================================
+   DIRECT CHAT (FIXED) — open instantly, try multiple columns
+   and payload shapes, listeners bound once.
+   ============================================================ */
+let _directChatCtx = null;
+
+function _renderDirectChatMessages(rows) {
+    const box = $('directChatBody');
+    if (!box) return;
+    if (!rows.length) {
+        box.innerHTML = `<div class="empty-state"><div class="em-icon">💬</div>No messages yet — say hi below.</div>`;
+        return;
+    }
+    box.innerHTML = rows.map(m => {
+        const c = _chatCols(m);
+        return `<div class="chat-bubble" style="${c.fromAdmin ? 'align-self:flex-end;border-left-color:#27ae60;background:#eafaf0;' : ''}">
+            <div class="cb-name">${escapeHTML(c.sender)}
+                <span class="cb-time">${c.time ? shortDate(c.time) : ''}</span>
+            </div>
+            <div class="cb-msg">${escapeHTML(c.text)}</div>
+        </div>`;
+    }).join('');
+    box.scrollTop = box.scrollHeight;
+}
+
+async function openDirectChat(type, id) {
     if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
     const rec = getAccountList(type).find(r => String(r.id) === String(id));
     if (!rec) { showToast('❌ Account not found', 'error'); return; }
-    const meta = ACCOUNT_TABLES[type];
+    const meta  = ACCOUNT_TABLES[type];
     const title = accountTitle(rec, type);
-    if (!confirm(`✅ APPROVE this ${meta.label.toLowerCase()}?\n\n"${title}"\n\nIt will become active and visible in the main app.`)) return;
 
-    const btn = document.querySelector(`button[onclick*="approveAccount('${type}','${safeId(id)}')"]`);
-    if (btn) btn.classList.add('busy');
+    // 1. open modal immediately
+    $('directChatTitle').textContent = `💬 Direct Chat · ${meta.label}`;
+    $('directChatSubtitle').textContent = `${title}  ·  id ${String(id).slice(0, 12)}…`;
+    $('directChatBody').innerHTML = `<div class="empty-state"><div class="em-icon">💬</div>Loading messages…</div>`;
+    $('directChatInput').value = '';
+    $('directChatModal').classList.add('open');
 
-    const nowIso = new Date().toISOString();
-    // Try flag styles in order until one succeeds
-    const payloads = [
-        { approved: true,  approved_at: nowIso, approved_by: 'admin' },
-        { is_approved: true, approved_at: nowIso },
-        { status: 'active', approved: true },
-        { status: 'active' },
-        { is_active: true }
-    ];
-    let success = false;
-    let lastErr = null;
-    for (const payload of payloads) {
+    _directChatCtx = { type, id: String(id), title };
+
+    // 2. try to load history — try each known recipient column
+    let rows = [];
+    const recipientCols = ['recipient_id', 'to_user_id', 'to_id', 'user_id', 'account_id'];
+    for (const col of recipientCols) {
         try {
-            const { error } = await sb.from(meta.table).update(payload).eq('id', id);
-            if (!error) { success = true; break; }
+            const { data, error } = await withTimeout(
+                sb.from('chat_messages').select('*')
+                  .eq(col, String(id))
+                  .order('created_at', { ascending: true })
+                  .limit(300),
+                5000, 'chat-hist-' + col
+            );
+            if (!error && Array.isArray(data) && data.length) { rows = data; break; }
+        } catch (e) { /* try next column */ }
+    }
+    // Fallback: if no recipient column matched, grab everything
+    if (!rows.length) {
+        try {
+            const { data } = await withTimeout(
+                sb.from('chat_messages').select('*')
+                  .order('created_at', { ascending: true })
+                  .limit(300),
+                5000, 'chat-hist-all'
+            );
+            rows = data || [];
+        } catch (e) { rows = []; }
+    }
+
+    _renderDirectChatMessages(rows);
+    const input = $('directChatInput');
+    if (input) { try { input.focus(); } catch (e) {} }
+}
+
+async function _sendDirectChat() {
+    if (!sb || !_directChatCtx) return;
+    const input = $('directChatInput');
+    const text  = (input.value || '').trim();
+    if (!text) return;
+
+    const { type, id } = _directChatCtx;
+    const btn = $('directChatSend');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Sending…'; }
+
+    const candidates = [
+        { sender_name: 'Admin', sender: 'admin', role: 'admin', from_admin: true,
+          recipient_id: String(id), account_type: type, message: text },
+        { sender_name: 'Admin', from_admin: true,
+          recipient_id: String(id), account_type: type, body: text },
+        { sender_name: 'Admin', from_admin: true,
+          recipient_id: String(id), text: text },
+        { sender: 'admin', message: text }
+    ];
+
+    let lastErr = null;
+    for (const payload of candidates) {
+        try {
+            const { error } = await sb.from('chat_messages').insert(payload);
+            if (!error) {
+                const now = new Date().toISOString();
+                const appended = {
+                    id: 'local-' + Date.now(),
+                    sender_name: 'Admin',
+                    from_admin: true,
+                    created_at: now,
+                    message: text
+                };
+                State.chat = (State.chat || []).concat([appended]);
+                renderChat();
+                try { await openDirectChat(type, id); } catch (e) {}
+                showToast('📤 Message sent', 'success', 2400);
+                if (btn) { btn.disabled = false; btn.textContent = '📤 Send'; }
+                return;
+            }
             lastErr = error;
         } catch (e) { lastErr = e; }
     }
 
-    if (!success) {
-        if (btn) btn.classList.remove('busy');
-        showToast('❌ Approve failed: ' + (lastErr?.message || 'unknown error'), 'error', 5000);
-        return;
-    }
-
-    // Update local state so UI reflects immediately
-    rec.approved = true;
-    rec.is_approved = true;
-    if (!rec.status || safeLower(rec.status) === 'pending') rec.status = 'active';
-    rec.approved_at = nowIso;
-    rec.approved_by = 'admin';
-
-    renderAccountList(type);
-    updateKPIs();
-    if (btn) btn.classList.remove('busy');
-    showToast(`✅ ${meta.label} approved: ${title}`, 'success', 3600);
-    touchLastUpdated();
+    if (btn) { btn.disabled = false; btn.textContent = '📤 Send'; }
+    let msg = lastErr?.message || 'unknown error';
+    if (lastErr?.code === '42501') msg = 'RLS denied INSERT on chat_messages for anon.';
+    if (lastErr?.code === '23502') msg = 'NOT NULL violation: ' + (lastErr.details || msg);
+    showToast('❌ Send failed: ' + msg, 'error', 6500);
 }
 
-/* Approve a pending_items row — copy data into the live table */
-async function approvePendingItem(id) {
-    if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
-    const p = (State.pendingItems || []).find(x => String(x.id) === String(id));
-    if (!p) { showToast('❌ Pending item not found', 'error'); return; }
-    const type = normalizeType(p.type);
-    const d = asObj(p.data);
-    const label = pick(d, ['businessName','business_name','name','title','full_name'], '(untitled)');
-    if (!confirm(`✅ APPROVE this ${type}?\n\n"${label}"\n\nIt will be copied to the live tables and visible in the main app.`)) return;
+/* ============================================================
+   BROADCAST MODAL
+   ============================================================ */
+let _broadcastAudience = null;
 
-    const btn = document.querySelector(`button[onclick*="approvePendingItem('${safeId(id)}')"]`);
-    if (btn) btn.classList.add('busy');
-
-    const nowIso = new Date().toISOString();
-    let targetTable = null;
-
-    try {
-        if (type === 'agent') {
-            targetTable = 'agents';
-            const payload = Object.assign({}, d, {
-                approved: true, approved_at: nowIso, approved_by: 'admin'
-            });
-            // Map common camelCase keys to snake_case for the agents table
-            if (payload.businessName && !payload.business_name) payload.business_name = payload.businessName;
-            if (payload.ownerName    && !payload.owner_name)    payload.owner_name = payload.ownerName;
-            if (payload.mobileMoney  && !payload.mobile_money)  payload.mobile_money = payload.mobileMoney;
-            if (payload.countryCode  && !payload.country_code)  payload.country_code = payload.countryCode;
-            await robustInsert('agents', payload);
-        } else if (type === 'business') {
-            targetTable = 'businesses';
-            const payload = Object.assign({}, d, {
-                approved: true, approved_at: nowIso, approved_by: 'admin'
-            });
-            if (payload.businessName && !payload.business_name) payload.business_name = payload.businessName;
-            if (payload.mobileMoney  && !payload.mobile_money)  payload.mobile_money = payload.mobileMoney;
-            await robustInsert('businesses', payload);
-        } else if (type === 'client') {
-            targetTable = 'clients';
-            const payload = Object.assign({}, d, {
-                status: 'active',
-                approved: true, approved_at: nowIso, approved_by: 'admin'
-            });
-            if (payload.fullName && !payload.name) payload.name = payload.fullName;
-            await robustInsert('clients', payload);
-        } else if (type === 'product' || type === 'service') {
-            // Append to the parent business's goods array
-            const bizId = d.business_id || d.businessId || d.cloud_id;
-            if (!bizId) throw new Error('Product/service has no business_id — cannot file it under a business.');
-            const { data: biz, error: bizErr } = await sb
-                .from('businesses').select('id, goods').eq('id', bizId).single();
-            if (bizErr) throw bizErr;
-            const goods = Array.isArray(biz.goods) ? biz.goods.slice() : [];
-            goods.push(Object.assign({}, d, {
-                type: type,
-                approved: true, approved_at: nowIso, approved_by: 'admin'
-            }));
-            const { error: updErr } = await sb.from('businesses').update({ goods }).eq('id', bizId);
-            if (updErr) throw updErr;
-            targetTable = 'businesses';
-        } else {
-            throw new Error(`Unknown pending type: "${p.type}"`);
-        }
-
-        // Mark pending row as approved
-        try {
-            const { error: markErr } = await sb.from('pending_items').update({
-                status: 'approved', reviewed_at: nowIso, reviewed_by: 'admin'
-            }).eq('id', id);
-            if (markErr) console.warn('⚠️ Could not mark pending as approved:', markErr.message);
-        } catch (e) { console.warn('⚠️ Mark pending failed:', e); }
-
-        // Update local state
-        p.status = 'approved';
-        p.reviewed_at = nowIso;
-        p.reviewed_by = 'admin';
-
-        // Reload the relevant live list so the new row appears immediately
-        if (targetTable === 'agents') await loadAgents();
-        else if (targetTable === 'businesses') await loadBusinesses();
-        else if (targetTable === 'clients') await loadClients();
-
-        renderPending(val('searchPending'));
-        updateKPIs();
-        touchLastUpdated();
-        showToast(`✅ ${type} approved → live ${targetTable} table`, 'success', 4000);
-    } catch (e) {
-        console.error('❌ approvePendingItem:', e);
-        showToast('❌ Approve failed: ' + (e.message || 'unknown error'), 'error', 6000);
-    } finally {
-        if (btn) btn.classList.remove('busy');
-    }
-}
-
-/* Reject a pending_items row */
-async function rejectPendingItem(id) {
-    if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
-    const p = (State.pendingItems || []).find(x => String(x.id) === String(id));
-    if (!p) { showToast('❌ Pending item not found', 'error'); return; }
-    const type = normalizeType(p.type);
-    const d = asObj(p.data);
-    const label = pick(d, ['businessName','business_name','name','title','full_name'], '(untitled)');
-    if (!confirm(`❌ REJECT this ${type}?\n\n"${label}"\n\nIt will be marked as rejected and won't appear in the live tables.`)) return;
-
-    const btn = document.querySelector(`button[onclick*="rejectPendingItem('${safeId(id)}')"]`);
-    if (btn) btn.classList.add('busy');
-
-    try {
-        const nowIso = new Date().toISOString();
-        const { error } = await sb.from('pending_items').update({
-            status: 'rejected', reviewed_at: nowIso, reviewed_by: 'admin'
-        }).eq('id', id);
-        if (error) throw error;
-        p.status = 'rejected';
-        p.reviewed_at = nowIso;
-        p.reviewed_by = 'admin';
-        renderPending(val('searchPending'));
-        updateKPIs();
-        touchLastUpdated();
-        showToast(`❌ ${type} rejected`, 'info', 3000);
-    } catch (e) {
-        console.error('❌ rejectPendingItem:', e);
-        showToast('❌ Reject failed: ' + (e.message || 'unknown error'), 'error', 5000);
-    } finally {
-        if (btn) btn.classList.remove('busy');
-    }
-}
-
-/* Approve an agent_clients queue row — copy it into the live clients table */
-async function approveClient(id) {
-    if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
-    const c = (State.agentClients || []).find(x => String(x.id) === String(id));
-    if (!c) { showToast('❌ Client not found', 'error'); return; }
-    if (!confirm(`✅ APPROVE client "${c.name || '(no name)'}"?\n\nThey will be added to the live clients table and visible in the main app.`)) return;
-
-    const btn = document.querySelector(`button[onclick*="approveClient('${safeId(id)}')"]`);
-    if (btn) btn.classList.add('busy');
-
-    const nowIso = new Date().toISOString();
-    try {
-        // Build a clients-table payload from the queue row
-        const payload = {
-            name:     c.name  || c.full_name || null,
-            phone:    c.phone || null,
-            email:    c.email || null,
-            city:     c.city  || null,
-            country:  c.country || null,
-            agent_id: c.agent_id || null,
-            status:   'active',
-            approved: true,
-            approved_at: nowIso,
-            approved_by: 'admin'
-        };
-        // Strip nulls so required fields default to table schema (not "NULL required")
-        Object.keys(payload).forEach(k => { if (payload[k] === null) delete payload[k]; });
-
-        await robustInsert('clients', payload);
-
-        // Mark queue row
-        try {
-            const { error: markErr } = await sb.from('agent_clients').update({
-                status: 'approved', reviewed_at: nowIso, reviewed_by: 'admin'
-            }).eq('id', id);
-            if (markErr) console.warn('⚠️ Could not mark queue row approved:', markErr.message);
-        } catch (e) { console.warn('⚠️ Queue mark failed:', e); }
-
-        c.status = 'approved';
-        c.reviewed_at = nowIso;
-        c.reviewed_by = 'admin';
-
-        // Refresh live clients list
-        State.clients = await fetchClients();
-        renderClients(val('searchClients'));
-        renderAgentClients(val('searchAgentClients'));
-        updateKPIs();
-        touchLastUpdated();
-        showToast(`✅ Client approved → live clients table`, 'success', 3600);
-    } catch (e) {
-        console.error('❌ approveClient:', e);
-        showToast('❌ Approve failed: ' + (e.message || 'unknown error'), 'error', 6000);
-    } finally {
-        if (btn) btn.classList.remove('busy');
-    }
-}
-
-/* Reject an agent_clients queue row */
-async function rejectClient(id) {
-    if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
-    const c = (State.agentClients || []).find(x => String(x.id) === String(id));
-    if (!c) { showToast('❌ Client not found', 'error'); return; }
-    if (!confirm(`❌ REJECT client "${c.name || '(no name)'}"?\n\nThe row will be marked as rejected and won't be added to the live clients table.`)) return;
-
-    const btn = document.querySelector(`button[onclick*="rejectClient('${safeId(id)}')"]`);
-    if (btn) btn.classList.add('busy');
-
-    try {
-        const nowIso = new Date().toISOString();
-        const { error } = await sb.from('agent_clients').update({
-            status: 'rejected', reviewed_at: nowIso, reviewed_by: 'admin'
-        }).eq('id', id);
-        if (error) throw error;
-        c.status = 'rejected';
-        c.reviewed_at = nowIso;
-        c.reviewed_by = 'admin';
-        renderAgentClients(val('searchAgentClients'));
-        updateKPIs();
-        touchLastUpdated();
-        showToast('❌ Client rejected', 'info', 2800);
-    } catch (e) {
-        console.error('❌ rejectClient:', e);
-        showToast('❌ Reject failed: ' + (e.message || 'unknown error'), 'error', 5000);
-    } finally {
-        if (btn) btn.classList.remove('busy');
-    }
-}
-
-async function changeComplaintStatus(id, status) {
-    const c = (State.complaints || []).find(x => String(x.id) === String(id));
-    if (!c) return;
-    const prev = c.status;
-    c.status = status;
-    renderComplaints(val('searchComplaints'));
-    try {
-        if (sb) {
-            const { error } = await sb.from('complaints').update({ status }).eq('id', id);
-            if (error) throw error;
-        }
-        showToast('✅ Status → ' + status, 'success', 2000);
-    } catch (e) {
-        c.status = prev; renderComplaints(val('searchComplaints'));
-        showToast('❌ Update failed: ' + (e.message || 'unknown'), 'error', 4000);
-    }
-}
-
-async function openEditBiz(id) {
-    showToast('✏️ Edit Biz #' + id + ' — implement in your code', 'info', 3000);
-}
-
-/* =================================================================
-   DIRECT CHAT + BROADCAST MESSAGING
-   ================================================================= */
-const ChatCtx = { type: null, id: null, recipientKey: null, recipientLabel: '', unsubscribe: null };
-const BroadcastCtx = { audience: null };
-let _sendingDirect = false;
-
-function accountDisplayName(type, rec) {
-    if (!rec) return 'Account';
-    if (type === 'agents')     return rec.business_name || rec.businessName || rec.owner_name || 'Agent';
-    if (type === 'businesses') return rec.name || rec.business_name || 'Business';
-    if (type === 'clients')    return rec.name || rec.full_name || 'Client';
-    if (type === 'users')      return rec.full_name || rec.name || rec.username || rec.email || rec.phone || 'User';
-    return 'Account';
-}
-function recipientKeyFor(type, id) { return `${type}:${id}`; }
-function recipientLabelFor(type, rec) {
-    const icon = { agents:'🏢', businesses:'🏪', clients:'👥', users:'🧑' }[type] || '📋';
-    return `${icon} ${accountDisplayName(type, rec)}`;
-}
-
-async function sendDirectMessage(recipientKey, recipientLabel, body, isNotification = false) {
-    if (!sb) throw new Error('Supabase not configured');
-    if (!recipientKey) throw new Error('Missing recipient');
-    const text = String(body || '').trim();
-    if (!text) throw new Error('Message is empty');
-
-    const payload = {
-        channel: 'direct',
-        recipient_key: recipientKey,
-        recipient_label: recipientLabel || recipientKey,
-        sender_name: 'Admin',
-        sender_key: 'admin',
-        admin_sender: true,
-        message: (isNotification ? '📢 ' : '') + text
+function updateBroadcastRecipientCount() {
+    const el = $('broadcastRecipientCount');
+    if (!el) return;
+    if (!_broadcastAudience) { el.innerHTML = '— recipients'; return; }
+    const counts = {
+        agents: (State.agents || []).length,
+        users: (State.users || []).length,
+        businesses: (State.businesses || []).length,
+        clients: (State.clients || []).length
     };
-
-    let result;
-    try {
-        result = await sbTimeout(
-            sb.from('chat_messages').insert(payload).select().single(),
-            8000, 'sendDirectMessage'
-        );
-    } catch (e) {
-        const msg = String(e && (e.message || e.details || e) || '').toLowerCase();
-        if (msg.includes('column') || msg.includes('schema cache') || msg.includes('does not exist')) {
-            throw new Error('Database columns missing. Run the SQL migration (add channel, recipient_key, recipient_label, admin_sender to chat_messages) in Supabase.');
-        }
-        throw e;
-    }
-
-    if (result.error) {
-        const msg = String(result.error.message || '').toLowerCase();
-        if (msg.includes('column') || msg.includes('schema cache') || msg.includes('does not exist')) {
-            throw new Error('Database columns missing. Run the SQL migration for chat_messages.');
-        }
-        throw result.error;
-    }
-    return result.data;
+    const total = _broadcastAudience === 'all'
+        ? Object.values(counts).reduce((a, b) => a + b, 0)
+        : counts[_broadcastAudience] || 0;
+    el.innerHTML = `<strong>${total}</strong> recipient(s)`;
 }
 
-async function fetchDirectThread(recipientKey) {
-    if (!sb) return [];
-    try {
-        const { data, error } = await withTimeout(
-            sb.from('chat_messages')
-              .select('*')
-              .eq('recipient_key', recipientKey)
-              .order('created_at', { ascending: true })
-              .limit(300),
-            8000, 'fetchDirectThread'
-        );
-        if (error) throw error;
-        return data || [];
-    } catch (e) {
-        console.warn('fetchDirectThread failed:', e && e.message);
-        return [];
-    }
+function updateBroadcastSendState() {
+    const btn = $('sendBroadcast');
+    if (!btn) return;
+    const msg = ($('broadcastMessage').value || '').trim();
+    btn.disabled = !(_broadcastAudience && msg.length > 0);
 }
 
-function renderDirectThread(messages) {
-    const wrap = $('directChatBody'); if (!wrap) return;
-    if (!messages || !messages.length) {
-        wrap.innerHTML = `<div class="empty-state"><div class="em-icon">💬</div>No messages yet — say hello 👋</div>`;
-        return;
-    }
-    wrap.innerHTML = messages.map(m => {
-        const fromAdmin = m.admin_sender === true || safeLower(m.sender_name) === 'admin';
-        const mine = fromAdmin ? 'margin-left:auto;background:#e8f0f8;border-left:none;border-right:3px solid #2c7da0;' : '';
-        return `<div class="chat-bubble" style="${mine}">
-            <span class="cb-name">${escapeHTML(fromAdmin ? '👑 Admin' : (m.sender_name || 'Account'))}</span>
-            <span class="cb-time">${shortDate(m.created_at)}</span>
-            <div class="cb-msg">${escapeHTML(m.message || '(empty)')}</div>
-        </div>`;
-    }).join('');
-    wrap.scrollTop = wrap.scrollHeight;
-}
+function openBroadcastModal(preselectAud) {
+    _broadcastAudience = preselectAud || null;
+    $('broadcastMessage').value = '';
+    $('broadcastAsNotification').checked = false;
 
-async function openDirectChat(type, id) {
-    const rec = getAccountList(type).find(r => String(r.id) === String(id));
-    if (!rec) { showToast('❌ Account not found', 'error'); return; }
-
-    ChatCtx.type = type;
-    ChatCtx.id = id;
-    ChatCtx.recipientKey = recipientKeyFor(type, id);
-    ChatCtx.recipientLabel = recipientLabelFor(type, rec);
-
-    $('directChatTitle').textContent = `💬 Chat with ${accountDisplayName(type, rec)}`;
-    $('directChatSubtitle').textContent = `${ChatCtx.recipientLabel} · key: ${ChatCtx.recipientKey}`;
-    $('directChatInput').value = '';
-    $('directChatBody').innerHTML = `<div class="empty-state"><div class="em-icon">💬</div>Loading thread…</div>`;
-    $('directChatModal').classList.add('open');
-
-    if (ChatCtx.unsubscribe) { try { ChatCtx.unsubscribe(); } catch (e) {} ChatCtx.unsubscribe = null; }
-
-    const initial = await fetchDirectThread(ChatCtx.recipientKey);
-    window.__directThreadCache = Array.isArray(initial) ? initial.slice() : [];
-    renderDirectThread(initial);
-
-    if (sb && sb.channel) {
-        try {
-            const ch = sb.channel('direct-chat-' + ChatCtx.recipientKey)
-                .on('postgres_changes',
-                    { event: 'INSERT', schema: 'public', table: 'chat_messages', filter: `recipient_key=eq.${ChatCtx.recipientKey}` },
-                    payload => {
-                        if (!payload || !payload.new) return;
-                        const exists = (window.__directThreadCache || []).some(x => String(x.id) === String(payload.new.id));
-                        if (exists) return;
-                        const msg = payload.new;
-                        const wrap = $('directChatBody'); if (!wrap) return;
-                        const empty = wrap.querySelector('.empty-state');
-                        if (empty) wrap.innerHTML = '';
-                        const fromAdmin = msg.admin_sender === true || safeLower(msg.sender_name) === 'admin';
-                        const mine = fromAdmin ? 'margin-left:auto;background:#e8f0f8;border-left:none;border-right:3px solid #2c7da0;' : '';
-                        const div = document.createElement('div');
-                        div.className = 'chat-bubble';
-                        div.style.cssText = mine;
-                        div.innerHTML = `<span class="cb-name">${escapeHTML(fromAdmin ? '👑 Admin' : (msg.sender_name || 'Account'))}</span>
-                            <span class="cb-time">${shortDate(msg.created_at)}</span>
-                            <div class="cb-msg">${escapeHTML(msg.message || '(empty)')}</div>`;
-                        wrap.appendChild(div);
-                        wrap.scrollTop = wrap.scrollHeight;
-                        if (Array.isArray(window.__directThreadCache)) window.__directThreadCache.push(msg);
-                    })
-                .subscribe();
-            ChatCtx.unsubscribe = () => { try { sb.removeChannel(ch); } catch (e) {} };
-        } catch (e) { console.warn('direct chat realtime subscribe failed:', e); }
-    }
-
-    setTimeout(() => { const inp = $('directChatInput'); if (inp) inp.focus(); }, 200);
-}
-
-async function sendFromDirectChat() {
-    if (_sendingDirect) return;
-    const inp = $('directChatInput');
-    if (!inp) return;
-    const text = inp.value.trim();
-    if (!text) return;
-    if (!ChatCtx.recipientKey) { showToast('❌ No recipient selected', 'error'); return; }
-
-    _sendingDirect = true;
-    const btn = $('directChatSend');
-    const originalText = btn ? btn.textContent : '';
-    if (btn) { btn.classList.add('busy'); btn.disabled = true; btn.textContent = '⏳ Sending…'; }
-
-    try {
-        await sendDirectMessage(ChatCtx.recipientKey, ChatCtx.recipientLabel, text);
-        inp.value = '';
-        showToast('📤 Sent', 'success', 1600);
-
-        const wrap = $('directChatBody');
-        if (wrap) {
-            const empty = wrap.querySelector('.empty-state');
-            if (empty) wrap.innerHTML = '';
-            const div = document.createElement('div');
-            div.className = 'chat-bubble';
-            div.style.cssText = 'margin-left:auto;background:#e8f0f8;border-left:none;border-right:3px solid #2c7da0;';
-            div.innerHTML =
-                '<span class="cb-name">👑 Admin</span>' +
-                '<span class="cb-time">just now</span>' +
-                '<div class="cb-msg">' + escapeHTML(text) + '</div>';
-            wrap.appendChild(div);
-            wrap.scrollTop = wrap.scrollHeight;
-        }
-
-        if (!ChatCtx.unsubscribe) {
-            const msgs = await fetchDirectThread(ChatCtx.recipientKey);
-            window.__directThreadCache = Array.isArray(msgs) ? msgs.slice() : [];
-            renderDirectThread(msgs);
-        }
-    } catch (e) {
-        console.error('❌ sendFromDirectChat:', e);
-        showToast('❌ Send failed: ' + (e.message || 'unknown error'), 'error', 5000);
-    } finally {
-        _sendingDirect = false;
-        if (btn) { btn.classList.remove('busy'); btn.disabled = false; btn.textContent = originalText || '📤 Send'; }
-    }
-}
-
-function audienceCount(aud) {
-    const s = State;
-    if (aud === 'agents')     return (s.agents || []).length;
-    if (aud === 'users')      return (s.users || []).length;
-    if (aud === 'businesses') return (s.businesses || []).length;
-    if (aud === 'clients')    return (s.clients || []).length;
-    if (aud === 'all')        return (s.agents||[]).length + (s.users||[]).length + (s.businesses||[]).length + (s.clients||[]).length;
-    return 0;
-}
-function audienceRecipients(aud) {
-    const out = [];
-    const push = (type, arr) => (arr || []).forEach(rec => {
-        out.push({ type, id: rec.id, key: recipientKeyFor(type, rec.id), label: recipientLabelFor(type, rec) });
+    document.querySelectorAll('#broadcastAudienceGrid .reason-option').forEach(opt => {
+        const radio = opt.querySelector('input');
+        const match = preselectAud && opt.dataset.aud === preselectAud;
+        radio.checked = match;
+        opt.classList.toggle('selected', match);
     });
-    if (aud === 'agents' || aud === 'all')     push('agents', State.agents);
-    if (aud === 'users' || aud === 'all')      push('users', State.users);
-    if (aud === 'businesses' || aud === 'all') push('businesses', State.businesses);
-    if (aud === 'clients' || aud === 'all')    push('clients', State.clients);
-    return out;
-}
-function updateBroadcastCount() {
-    const el = $('broadcastRecipientCount'); if (!el) return;
-    if (!BroadcastCtx.audience) { el.textContent = '— recipients'; $('sendBroadcast').disabled = true; return; }
-    const n = audienceCount(BroadcastCtx.audience);
-    el.innerHTML = `<strong>${n}</strong> recipient(s) — ${BroadcastCtx.audience}`;
-    $('sendBroadcast').disabled = !(n > 0 && ($('broadcastMessage').value || '').trim());
+
+    updateBroadcastRecipientCount();
+    updateBroadcastSendState();
+    $('broadcastModal').classList.add('open');
 }
 
 async function sendBroadcast() {
     if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
-    const aud = BroadcastCtx.audience;
-    const text = ($('broadcastMessage').value || '').trim();
-    const asNotif = $('broadcastAsNotification').checked;
-    if (!aud) { showToast('❌ Choose an audience', 'error'); return; }
-    if (!text) { showToast('❌ Message is empty', 'error'); return; }
-    const recipients = audienceRecipients(aud);
-    if (!recipients.length) { showToast('❌ No recipients in that group', 'error'); return; }
-    if (!confirm(`📢 Send broadcast to ${recipients.length} ${aud}?\n\n"${text.substring(0,140)}${text.length>140?'…':''}"`)) return;
+    const msg = ($('broadcastMessage').value || '').trim();
+    if (!msg || !_broadcastAudience) return;
+
+    const isNotif = $('broadcastAsNotification').checked;
+    const tableMap = { agents: 'agents', users: 'users', businesses: 'businesses', clients: 'clients' };
+    const targets = _broadcastAudience === 'all' ? Object.keys(tableMap) : [_broadcastAudience];
 
     const btn = $('sendBroadcast');
-    if (btn) { btn.disabled = true; btn.textContent = '⏳ Sending…'; }
+    btn.disabled = true;
+    btn.textContent = '⏳ Sending…';
 
-    const rows = recipients.map(r => ({
-        channel: 'broadcast',
-        recipient_key: r.key,
-        recipient_label: r.label,
-        sender_name: 'Admin',
-        sender_key: 'admin',
-        admin_sender: true,
-        message: (asNotif ? '📢 ' : '') + text
-    }));
+    let sent = 0, failed = 0;
+    const text = isNotif ? '📢 ' + msg : msg;
 
-    try {
-        const CHUNK = 500;
-        let sent = 0;
-        for (let i = 0; i < rows.length; i += CHUNK) {
-            const slice = rows.slice(i, i + CHUNK);
-            const res = await sbTimeout(
-                sb.from('chat_messages').insert(slice),
-                12000, 'sendBroadcast-chunk-' + i
-            );
-            if (res.error) {
-                const msg = String(res.error.message || '').toLowerCase();
-                if (msg.includes('column') || msg.includes('schema cache') || msg.includes('does not exist')) {
-                    throw new Error('Database columns missing. Run the SQL migration for chat_messages.');
-                }
-                throw res.error;
+    for (const t of targets) {
+        const list = { agents: State.agents, users: State.users, businesses: State.businesses, clients: State.clients }[t] || [];
+        for (const rec of list) {
+            const payloads = [
+                { sender_name: 'Admin', from_admin: true, recipient_id: String(rec.id), account_type: t, message: text },
+                { sender_name: 'Admin', from_admin: true, recipient_id: String(rec.id), body: text },
+                { sender: 'admin', message: text }
+            ];
+            let ok = false;
+            for (const p of payloads) {
+                try {
+                    const { error } = await sb.from('chat_messages').insert(p);
+                    if (!error) { ok = true; break; }
+                } catch (e) {}
             }
-            sent += slice.length;
+            if (ok) sent++; else failed++;
         }
-        showToast(`📢 Broadcast sent to ${sent} account(s)`, 'success', 4200);
-        $('broadcastMessage').value = '';
-        $('broadcastAsNotification').checked = false;
+    }
+
+    btn.disabled = false;
+    btn.textContent = '📤 Send Broadcast';
+
+    if (sent > 0) {
+        showToast(`📢 Broadcast sent to ${sent} account(s)${failed ? ' · ' + failed + ' failed' : ''}`, 'success', 4200);
         $('broadcastModal').classList.remove('open');
-        BroadcastCtx.audience = null;
-        updateBroadcastCount();
-        touchLastUpdated();
-    } catch (e) {
-        console.error('❌ sendBroadcast:', e);
-        showToast('❌ Broadcast failed: ' + (e.message || 'unknown error'), 'error', 6000);
-    } finally {
-        if (btn) { btn.disabled = false; btn.textContent = '📤 Send Broadcast'; }
+        _broadcastAudience = null;
+    } else {
+        showToast(`❌ Broadcast failed to send`, 'error', 4600);
     }
 }
 
-function wireBroadcastAudience() {
-    const grid = $('broadcastAudienceGrid'); if (!grid) return;
-    grid.querySelectorAll('.reason-option').forEach(opt => {
-        opt.addEventListener('click', () => {
-            grid.querySelectorAll('.reason-option').forEach(o => o.classList.remove('selected'));
-            opt.classList.add('selected');
-            BroadcastCtx.audience = opt.dataset.aud;
-            updateBroadcastCount();
+/* ============================================================
+   CSV EXPORT
+   ============================================================ */
+function exportCSV(filename, rows, columns) {
+    if (!rows || !rows.length) { showToast('Nothing to export', 'warn'); return; }
+    const cols = columns || Object.keys(rows[0]);
+    const header = cols.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',');
+    const body = rows.map(r => cols.map(c => {
+        let v = r[c];
+        if (v == null) v = '';
+        if (typeof v === 'object') v = JSON.stringify(v);
+        return `"${String(v).replace(/"/g, '""')}"`;
+    }).join(',')).join('\n');
+    const blob = new Blob([header + '\n' + body], { type: 'text/csv' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('⬇️ Exported ' + filename, 'success', 2400);
+}
+
+/* ============================================================
+   DIAGNOSTICS
+   ============================================================ */
+async function diagnoseUsers() {
+    if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
+    showToast('🩺 Diagnosing user tables…', 'info', 3000);
+    const results = [];
+    for (const table of USER_SOURCES.concat(['all_registered_users'])) {
+        try {
+            const { data, error } = await withTimeout(sb.from(table).select('*').limit(1), 4000, table);
+            if (error) results.push(`${table}: ❌ ${error.message}`);
+            else results.push(`${table}: ✅ ${data.length} row(s) visible`);
+        } catch (e) {
+            results.push(`${table}: ⚠️ ${e.message}`);
+        }
+    }
+    let msg = '🩺 User Table Diagnosis\n\n' + results.join('\n');
+    msg += '\n\nResolved source: ' + (USER_RESOLVED_SOURCE || 'unresolved');
+    alert(msg);
+    console.log(msg);
+}
+
+async function diagnoseChat() {
+    if (!sb) return;
+    const info = [];
+    try {
+        const { data, error, count } = await sb.from('chat_messages').select('*', { count: 'exact' }).limit(1);
+        if (error) info.push('❌ SELECT failed: ' + error.message);
+        else info.push(`✅ chat_messages accessible · count: ${count ?? '?'} · sample: ${data.length} row(s)`);
+    } catch (e) { info.push('⚠️ ' + e.message); }
+    alert('🩺 Chat Diagnosis\n\n' + info.join('\n') + '\n\nRealtime: ' + (State.realtimeConnected ? 'connected' : 'not connected'));
+}
+
+/* ============================================================
+   BOOT / TAB SWITCHING / BINDINGS / REALTIME
+   ============================================================ */
+function switchTab(name) {
+    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + name));
+    State.activeTab = name;
+}
+
+async function refreshAll() {
+    if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
+    showToast('🔄 Refreshing…', 'info', 1200);
+    try {
+        setTxLoadStatus('Loading…', false);
+        const [tx, ag, biz, cli, usr, comp, pay, sub, chat, pend, ac] = await Promise.all([
+            fetchTransactions().catch(() => []),
+            fetchAgents().catch(() => []),
+            fetchBusinesses().catch(() => []),
+            fetchClients().catch(() => []),
+            fetchUsers().catch(() => []),
+            fetchComplaints().catch(() => []),
+            fetchPaybacks().catch(() => []),
+            fetchSubscribers().catch(() => []),
+            fetchChat().catch(() => []),
+            fetchPendingItems().catch(() => []),
+            fetchAgentClients().catch(() => [])
+        ]);
+        State.transactions = tx;
+        State.agents = ag;
+        State.businesses = biz;
+        State.clients = cli;
+        State.users = usr;
+        State.complaints = comp;
+        State.paybacks = pay;
+        State.subscribers = sub;
+        State.chat = chat || [];
+        State.pendingItems = pend;
+        State.agentClients = ac;
+
+        // Populate the edit-biz country filter
+        const cs = $('editBizCountryFilter');
+        if (cs) {
+            const countries = new Set();
+            (State.businesses || []).forEach(b => { if (b.country) countries.add(b.country); });
+            const current = cs.value || 'all';
+            cs.innerHTML = '<option value="all">All Countries</option>' +
+                Array.from(countries).sort().map(c => `<option value="${escapeHTML(c)}">${escapeHTML(c)}</option>`).join('');
+            cs.value = (current === 'all' || countries.has(current)) ? current : 'all';
+        }
+
+        // Render everything
+        renderTransactions(val('searchTx'));
+        renderAgents(val('searchAgents'));
+        renderBusinesses(val('searchBusinesses'));
+        renderEditBiz(val('searchEditBiz'));
+        renderClients(val('searchClients'));
+        renderUsers(val('searchUsers'));
+        renderComplaints(val('searchComplaints'));
+        renderPending(val('searchPending'));
+        renderAgentClients(val('searchAgentClients'));
+        renderPaybacks(val('searchPaybacks'));
+        renderSubs(val('searchSubs'));
+        renderChat();
+        updateKPIs();
+        touchLastUpdated();
+
+        // sync indicator
+        const syncEl = $('syncIndicator');
+        if (syncEl) { syncEl.className = 'sync-indicator ok'; syncEl.textContent = '✅ Synced'; }
+
+        setTxLoadStatus(`${(State.transactions || []).length} loaded`, true);
+    } catch (e) {
+        console.error('refreshAll failed:', e);
+        setTxLoadFailed('Error');
+    }
+}
+
+function setupRealtime() {
+    if (!sb) return;
+    try {
+        const ch = sb.channel('dashboard-live')
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, () => {
+                fetchTransactions().then(tx => { State.transactions = tx; renderTransactions(val('searchTx')); updateKPIs(); });
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'chat_messages' }, (payload) => {
+                if (payload.new) {
+                    State.chat = (State.chat || []).concat([payload.new]);
+                    renderChat();
+                }
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'pending_items' }, () => {
+                fetchPendingItems().then(p => { State.pendingItems = p; renderPending(val('searchPending')); updateKPIs(); });
+            })
+            .subscribe((status) => {
+                const el = $('chatRealtimeStatus');
+                if (status === 'SUBSCRIBED') {
+                    State.realtimeConnected = true;
+                    setConnection('online');
+                    if (el) { el.textContent = '📡 realtime connected'; el.style.background = '#e8f8f0'; el.style.color = '#27ae60'; }
+                } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                    State.realtimeConnected = false;
+                    setConnection('offline');
+                    if (el) { el.textContent = '📴 realtime ' + status.toLowerCase(); el.style.background = '#fdeaea'; el.style.color = '#c0392b'; }
+                }
+            });
+        State.channels.push(ch);
+    } catch (e) {
+        console.warn('Realtime setup failed:', e);
+    }
+}
+
+/* ---- Bind everything once ---- */
+function bindAllUI() {
+    // Tabs
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+
+    // Top bar
+    on('approveHeaderBtn', 'click', () => {
+        const t = document.querySelector('.tab-btn[data-tab="approvals"]');
+        if (t) t.click();
+    });
+    on('globalRefreshBtn', 'click', refreshAll);
+    on('diagnoseUsers', 'click', diagnoseUsers);
+    on('headerBroadcastBtn', 'click', (e) => {
+        e.stopPropagation();
+        $('headerBroadcastMenu').classList.toggle('open');
+    });
+    document.querySelectorAll('#headerBroadcastMenu .hbm-item').forEach(item => {
+        item.addEventListener('click', () => {
+            $('headerBroadcastMenu').classList.remove('open');
+            openBroadcastModal(item.dataset.aud);
         });
     });
-    const msg = $('broadcastMessage');
-    if (msg) msg.addEventListener('input', updateBroadcastCount);
-}
+    document.addEventListener('click', (e) => {
+        const wrap = $('headerBroadcastMenu');
+        const btn = $('headerBroadcastBtn');
+        if (!wrap || !btn) return;
+        if (!btn.contains(e.target) && !wrap.contains(e.target)) {
+            wrap.classList.remove('open');
+        }
+    });
 
-function wireChatFeatures() {
-    /* ---------- HEADER BROADCAST DROPDOWN ---------- */
-    const menu = $('headerBroadcastMenu');
-    const btn = $('headerBroadcastBtn');
-    const wrap = menu ? menu.parentElement : null;
+    // Transactions
+    on('searchTx', 'input', e => renderTransactions(e.target.value));
+    on('refreshTx', 'click', async () => {
+        State.transactions = await fetchTransactions();
+        renderTransactions(val('searchTx'));
+        updateKPIs(); touchLastUpdated();
+    });
+    on('exportTx', 'click', () => exportCSV('transactions.csv', State.transactions));
 
-    if (btn && menu && wrap) {
-        // Toggle on button click
-        btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            menu.classList.toggle('open');
+    // Agents
+    on('searchAgents', 'input', e => renderAgents(e.target.value));
+    on('agentStatusFilter', 'change', () => renderAgents(val('searchAgents')));
+    on('refreshAgents', 'click', async () => {
+        State.agents = await fetchAgents();
+        renderAgents(val('searchAgents'));
+        updateKPIs(); touchLastUpdated();
+    });
+    on('exportAgents', 'click', () => exportCSV('agents.csv', State.agents));
+
+    // Businesses
+    on('searchBusinesses', 'input', e => renderBusinesses(e.target.value));
+    on('businessStatusFilter', 'change', () => renderBusinesses(val('searchBusinesses')));
+    on('refreshBusinesses', 'click', async () => {
+        State.businesses = await fetchBusinesses();
+        renderBusinesses(val('searchBusinesses'));
+        renderEditBiz(val('searchEditBiz'));
+        updateKPIs(); touchLastUpdated();
+    });
+    on('exportBusinesses', 'click', () => exportCSV('businesses.csv', State.businesses));
+
+    // Edit Biz
+    on('searchEditBiz', 'input', e => renderEditBiz(e.target.value));
+    on('editBizCountryFilter', 'change', () => renderEditBiz(val('searchEditBiz')));
+    on('refreshEditBiz', 'click', async () => {
+        State.businesses = await fetchBusinesses();
+        renderEditBiz(val('searchEditBiz'));
+    });
+
+    // Clients
+    on('searchClients', 'input', e => renderClients(e.target.value));
+    on('clientStatusFilter', 'change', () => renderClients(val('searchClients')));
+    on('refreshClients', 'click', async () => {
+        State.clients = await fetchClients();
+        renderClients(val('searchClients'));
+        updateKPIs(); touchLastUpdated();
+    });
+    on('exportClients', 'click', () => exportCSV('clients.csv', State.clients));
+
+    // Users
+    on('searchUsers', 'input', e => renderUsers(e.target.value));
+    on('userStatusFilter', 'change', () => renderUsers(val('searchUsers')));
+    on('userRoleFilter', 'change', () => renderUsers(val('searchUsers')));
+    on('refreshUsers', 'click', async () => {
+        State.users = await fetchUsers();
+        renderUsers(val('searchUsers'));
+        updateKPIs(); touchLastUpdated();
+    });
+    on('exportUsers', 'click', () => exportCSV('users.csv', State.users));
+    on('showUserSource', 'click', () => showToast('🔎 Source: ' + (USER_RESOLVED_SOURCE || 'unresolved'), 'info', 4000));
+    on('showViolationLog', 'click', showViolationLog);
+
+    // Complaints
+    on('searchComplaints', 'input', e => renderComplaints(e.target.value));
+    on('refreshComplaints', 'click', async () => {
+        State.complaints = await fetchComplaints();
+        renderComplaints(val('searchComplaints'));
+        updateKPIs(); touchLastUpdated();
+    });
+
+    // Approvals
+    on('searchPending', 'input', e => renderPending(e.target.value));
+    on('pendingTypeFilter', 'change', () => renderPending(val('searchPending')));
+    on('refreshPending', 'click', async () => {
+        State.pendingItems = await fetchPendingItems();
+        State.agentClients = await fetchAgentClients();
+        renderPending(val('searchPending'));
+        renderAgentClients(val('searchAgentClients'));
+        updateKPIs(); touchLastUpdated();
+    });
+    on('toggleReviewed', 'click', () => {
+        State.showReviewed = !State.showReviewed;
+        const btn = $('toggleReviewed');
+        if (btn) btn.textContent = State.showReviewed ? '🙈 Hide Reviewed' : '👁️ Show Reviewed';
+        renderPending(val('searchPending'));
+    });
+    on('searchAgentClients', 'input', e => renderAgentClients(e.target.value));
+    on('refreshAgentClients', 'click', async () => {
+        State.agentClients = await fetchAgentClients();
+        renderAgentClients(val('searchAgentClients'));
+        updateKPIs(); touchLastUpdated();
+    });
+
+    // Paybacks
+    on('searchPaybacks', 'input', e => renderPaybacks(e.target.value));
+    on('refreshPaybacks', 'click', async () => {
+        State.paybacks = await fetchPaybacks();
+        renderPaybacks(val('searchPaybacks'));
+        updateKPIs(); touchLastUpdated();
+    });
+    on('exportPaybacks', 'click', () => exportCSV('paybacks.csv', State.paybacks));
+
+    // Subscribers
+    on('searchSubs', 'input', e => renderSubs(e.target.value));
+    on('refreshSubs', 'click', async () => {
+        State.subscribers = await fetchSubscribers();
+        renderSubs(val('searchSubs'));
+        updateKPIs(); touchLastUpdated();
+    });
+    on('exportSubs', 'click', () => exportCSV('subscribers.csv', State.subscribers));
+
+    // Chat
+    on('refreshChat', 'click', async () => {
+        const c = await fetchChat();
+        if (c) { State.chat = c; renderChat(); }
+        touchLastUpdated();
+    });
+    on('diagnoseChat', 'click', diagnoseChat);
+    on('clearChatView', 'click', () => { State.chat = []; renderChat(); });
+
+    // Modals: detail
+    on('closeModal', 'click', closeDetailModal);
+    on('detailModal', 'click', (e) => { if (e.target.id === 'detailModal') closeDetailModal(); });
+
+    // Modals: suspend reason
+    on('closeReasonModal', 'click', closeReasonModal);
+    on('cancelReason', 'click', closeReasonModal);
+    on('confirmReason', 'click', confirmSuspendFromModal);
+    on('reasonModal', 'click', (e) => { if (e.target.id === 'reasonModal') closeReasonModal(); });
+
+    // Modals: edit biz
+    on('closeEditBizModal', 'click', () => { $('editBizModal').classList.remove('open'); _editBizCtx = null; });
+    on('ebCancel', 'click', () => { $('editBizModal').classList.remove('open'); _editBizCtx = null; });
+    on('ebSave', 'click', saveEditBiz);
+    on('ebReload', 'click', () => location.reload());
+    on('ebDelete', 'click', () => {
+        if (_editBizCtx) deleteAccount('businesses', _editBizCtx.id);
+    });
+    on('ebAddProduct', 'click', () => {
+        const list = $('ebProductsList');
+        if (!list) return;
+        const empty = list.querySelector('.pe-empty');
+        if (empty) empty.remove();
+        const tmp = document.createElement('div');
+        tmp.innerHTML = renderProductRow({ name: '', price: '', currency: 'SLL' }, 0);
+        const row = tmp.firstElementChild;
+        list.appendChild(row);
+        row.querySelector('.pe-del').addEventListener('click', () => {
+            row.remove();
+            if (!list.querySelectorAll('.pe-row').length) {
+                list.innerHTML = `<div class="pe-empty">No products yet — click ➕ Add Item</div>`;
+            }
         });
+    });
 
-        // Close when clicking outside
-        document.addEventListener('click', (e) => {
-            if (!wrap.contains(e.target)) menu.classList.remove('open');
-        });
-
-        // Close on Escape
-        document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape') menu.classList.remove('open');
-        });
-
-        // Selecting an audience → open the composer pre-scoped
-        menu.querySelectorAll('[data-aud]').forEach(opt => {
-            opt.addEventListener('click', () => {
-                const aud = opt.dataset.aud;
-                menu.classList.remove('open');
-
-                BroadcastCtx.audience = aud;
-                // Mirror the selection inside the modal grid
-                const grid = $('broadcastAudienceGrid');
-                if (grid) {
-                    grid.querySelectorAll('.reason-option').forEach(o => {
-                        o.classList.toggle('selected', o.dataset.aud === aud);
-                    });
-                }
-                $('broadcastMessage').value = '';
-                $('broadcastAsNotification').checked = false;
-                updateBroadcastCount();
-                $('broadcastModal').classList.add('open');
-                setTimeout(() => { const ta = $('broadcastMessage'); if (ta) ta.focus(); }, 150);
-            });
-        });
-    }
-
-    /* ---------- DIRECT CHAT ---------- */
+    // Modals: direct chat
     on('closeDirectChat', 'click', () => {
         $('directChatModal').classList.remove('open');
-        if (ChatCtx.unsubscribe) { try { ChatCtx.unsubscribe(); } catch (e) {} ChatCtx.unsubscribe = null; }
-        ChatCtx.type = null; ChatCtx.id = null; ChatCtx.recipientKey = null; ChatCtx.recipientLabel = '';
-        window.__directThreadCache = [];
+        _directChatCtx = null;
     });
-    on('directChatSend', 'click', sendFromDirectChat);
+    on('directChatModal', 'click', (e) => {
+        if (e.target.id === 'directChatModal') {
+            $('directChatModal').classList.remove('open');
+            _directChatCtx = null;
+        }
+    });
+    // Chat send - bound once, never orphaned
+    on('directChatSend', 'click', _sendDirectChat);
+    on('directChatInput', 'keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); _sendDirectChat(); }
+    });
 
-    (function bindDirectChatKeys() {
-        const inp = $('directChatInput');
-        if (!inp || inp._bound) return;
-        inp._bound = true;
-        inp.addEventListener('keydown', function (e) {
-            if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                e.stopPropagation();
-                sendFromDirectChat();
-            }
-        });
-    })();
-
-    /* ---------- BROADCAST MODAL ---------- */
-    on('closeBroadcast', 'click', () => { $('broadcastModal').classList.remove('open'); BroadcastCtx.audience = null; });
-    on('cancelBroadcast', 'click', () => { $('broadcastModal').classList.remove('open'); BroadcastCtx.audience = null; });
+    // Modals: broadcast
+    on('closeBroadcast', 'click', () => { $('broadcastModal').classList.remove('open'); _broadcastAudience = null; });
+    on('cancelBroadcast', 'click', () => { $('broadcastModal').classList.remove('open'); _broadcastAudience = null; });
+    on('broadcastModal', 'click', (e) => { if (e.target.id === 'broadcastModal') { $('broadcastModal').classList.remove('open'); _broadcastAudience = null; } });
     on('sendBroadcast', 'click', sendBroadcast);
-    on('broadcastMessage', 'keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendBroadcast(); } });
-
-    wireBroadcastAudience();
-    window.__directThreadCache = [];
+    document.querySelectorAll('#broadcastAudienceGrid .reason-option').forEach(opt => {
+        opt.addEventListener('click', () => {
+            document.querySelectorAll('#broadcastAudienceGrid .reason-option').forEach(o => o.classList.remove('selected'));
+            opt.classList.add('selected');
+            const radio = opt.querySelector('input');
+            if (radio) radio.checked = true;
+            _broadcastAudience = opt.dataset.aud;
+            updateBroadcastRecipientCount();
+            updateBroadcastSendState();
+        });
+    });
+    on('broadcastMessage', 'input', updateBroadcastSendState);
 }
 
-window.openDirectChat = openDirectChat;
-window.sendDirectMessage = sendDirectMessage;
-window.approveAccount = approveAccount;
-window.approvePendingItem = approvePendingItem;
-window.rejectPendingItem = rejectPendingItem;
-window.approveClient = approveClient;
-window.rejectClient = rejectClient;
+/* ---- Bootstrap ---- */
+async function init() {
+    setConnection('connecting');
+    bindAllUI();
 
-/* =================================================================
-   TAB SWITCHING + WIRING
-   ================================================================= */
-function switchTab(tab) {
-    State.activeTab = tab;
-    document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + tab));
-    if (tab === 'transactions') loadTransactions();
-    else if (tab === 'agents') loadAgents();
-    else if (tab === 'businesses') loadBusinesses();
-    else if (tab === 'editbiz') loadBusinesses();
-    else if (tab === 'clients') loadClients();
-    else if (tab === 'users') loadUsers();
-    else if (tab === 'complaints') loadComplaints();
-    else if (tab === 'approvals') { loadPendingItems(); loadAgentClients(); }
-    else if (tab === 'paybacks') loadPaybacks();
-    else if (tab === 'subscribers') loadSubscribers();
-    else if (tab === 'chat') loadChat();
-}
-
-function updateKPIs() {
-    const tx = State.transactions || [];
-    const agents = State.agents || [];
-    const complaints = State.complaints || [];
-    const paybacks = State.paybacks || [];
-    const pending = State.pendingItems || [];
-    const clients = State.clients || [];
-    const users = State.users || [];
-    const subs = State.subscribers || [];
-
-    $('kpiTx').textContent = tx.length;
-    $('kpiTxSub').textContent = `${tx.filter(t => safeLower(t.status || 'confirmed') === 'confirmed').length} confirmed`;
-
-    const vol = tx.reduce((s, t) => s + (parseFloat(t.total) || 0), 0);
-    $('kpiVolume').textContent = fmtMoney(vol);
-
-    $('kpiAgents').textContent = agents.length;
-    $('kpiAgentsSub').textContent = `${agents.filter(a => a.approved).length} approved`;
-
-    $('kpiComplaints').textContent = complaints.length;
-    $('kpiComplaintsSub').textContent = `${complaints.filter(c => safeLower(c.status || 'pending') === 'pending').length} pending`;
-
-    $('kpiPaybacks').textContent = paybacks.length;
-    const payTotal = paybacks.reduce((s, p) => s + (parseFloat(p.agent_commission) || 0), 0);
-    $('kpiPaybacksSub').textContent = `${fmtMoney(payTotal)} total`;
-
-    const pendPending = pending.filter(p => (p.status || 'pending') === 'pending').length;
-    const queuePending = (State.agentClients || []).filter(c => safeLower(c.status || 'pending') === 'pending').length;
-    $('kpiApprovals').textContent = pending.length + queuePending;
-    $('kpiApprovalsSub').textContent = `${pendPending + queuePending} pending items`;
-
-    const allAccounts = agents.concat(State.businesses || [], clients, users);
-    const suspended = allAccounts.filter(isSuspended).length;
-    $('kpiSuspended').textContent = suspended;
-    $('kpiSuspendedSub').textContent = `${allAccounts.length} accounts total`;
-
-    $('kpiUsers').textContent = users.length;
-    $('kpiUsersSub').textContent = `${users.length} registered`;
-    $('kpiSubs').textContent = subs.length;
-
-    // Tab badges
-    const pendingAgents = agents.filter(a => a.approved === false).length;
-    const pendingBiz = (State.businesses || []).filter(b => isPendingApproval('businesses', b)).length;
-    setBadge('badgeAgents', pendingAgents);
-    setBadge('badgeBusinesses', pendingBiz);
-    setBadge('badgeClients', queuePending);
-    setBadge('badgeUsers', users.filter(u => isSuspended(u)).length);
-    setBadge('badgeComplaints', complaints.filter(c => safeLower(c.status || 'pending') === 'pending').length);
-    setBadge('badgeApprovals', pendPending + queuePending);
-
-    // Header Approve button counter
-    const approveCount = pendPending + queuePending + pendingAgents + pendingBiz;
-    const hb = $('approveCount'); if (hb) hb.textContent = approveCount;
-    const hbBtn = $('approveHeaderBtn'); if (hbBtn) hbBtn.classList.toggle('has-activity', approveCount > 0);
-}
-
-async function loadTransactions() {
-    setTxLoadStatus('Loading…', false);
-    State.transactions = await fetchTransactions();
-    renderTransactions(val('searchTx'));
-    updateKPIs();
-    touchLastUpdated();
-}
-async function loadAgents() {
-    State.agents = await fetchAgents();
-    renderAgents(val('searchAgents'));
-    updateKPIs();
-    touchLastUpdated();
-}
-async function loadBusinesses() {
-    State.businesses = await fetchBusinesses();
-    renderBusinesses(val('searchBusinesses'));
-    renderEditBiz(val('searchEditBiz'));
-    updateKPIs();
-    touchLastUpdated();
-}
-async function loadClients() {
-    State.clients = await fetchClients();
-    renderClients(val('searchClients'));
-    updateKPIs();
-    touchLastUpdated();
-}
-async function loadUsers() {
-    State.users = await fetchUsers();
-    renderUsers(val('searchUsers'));
-    updateKPIs();
-    touchLastUpdated();
-}
-async function loadComplaints() {
-    State.complaints = await fetchComplaints();
-    renderComplaints(val('searchComplaints'));
-    updateKPIs();
-    touchLastUpdated();
-}
-async function loadPaybacks() {
-    State.paybacks = await fetchPaybacks();
-    renderPaybacks(val('searchPaybacks'));
-    updateKPIs();
-    touchLastUpdated();
-}
-async function loadSubscribers() {
-    State.subscribers = await fetchSubscribers();
-    renderSubs(val('searchSubs'));
-    updateKPIs();
-    touchLastUpdated();
-}
-async function loadChat() {
-    const data = await fetchChat();
-    if (data !== null) State.chat = data;
-    renderChat();
-    touchLastUpdated();
-}
-async function loadPendingItems() {
-    State.pendingItems = await fetchPendingItems();
-    renderPending(val('searchPending'));
-    updateKPIs();
-    touchLastUpdated();
-}
-async function loadAgentClients() {
-    State.agentClients = await fetchAgentClients();
-    renderAgentClients(val('searchAgentClients'));
-    updateKPIs();
-    touchLastUpdated();
-}
-
-/* Wiring */
-document.querySelectorAll('.tab-btn').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
-on('approveHeaderBtn', 'click', () => switchTab('approvals'));
-on('globalRefreshBtn', 'click', async () => {
-    showToast('🔄 Refreshing all data…', 'info', 1500);
-    await Promise.all([loadTransactions(), loadAgents(), loadBusinesses(), loadClients(), loadUsers(), loadComplaints(), loadPaybacks(), loadSubscribers(), loadChat(), loadPendingItems(), loadAgentClients()]);
-    showToast('✅ All data refreshed', 'success', 1800);
-});
-on('refreshTx', 'click', loadTransactions);
-on('refreshAgents', 'click', loadAgents);
-on('refreshBusinesses', 'click', loadBusinesses);
-on('refreshEditBiz', 'click', loadBusinesses);
-on('refreshClients', 'click', loadClients);
-on('refreshUsers', 'click', loadUsers);
-on('refreshComplaints', 'click', loadComplaints);
-on('refreshPaybacks', 'click', loadPaybacks);
-on('refreshSubs', 'click', loadSubscribers);
-on('refreshChat', 'click', loadChat);
-on('refreshPending', 'click', loadPendingItems);
-on('refreshAgentClients', 'click', loadAgentClients);
-on('searchTx', 'input', e => renderTransactions(e.target.value));
-on('searchAgents', 'input', e => renderAgents(e.target.value));
-on('searchBusinesses', 'input', e => renderBusinesses(e.target.value));
-on('searchEditBiz', 'input', e => renderEditBiz(e.target.value));
-on('searchClients', 'input', e => renderClients(e.target.value));
-on('searchUsers', 'input', e => renderUsers(e.target.value));
-on('searchComplaints', 'input', e => renderComplaints(e.target.value));
-on('searchPaybacks', 'input', e => renderPaybacks(e.target.value));
-on('searchSubs', 'input', e => renderSubs(e.target.value));
-on('searchPending', 'input', e => renderPending(e.target.value));
-on('searchAgentClients', 'input', e => renderAgentClients(e.target.value));
-on('agentStatusFilter', 'change', () => renderAgents(val('searchAgents')));
-on('businessStatusFilter', 'change', () => renderBusinesses(val('searchBusinesses')));
-on('clientStatusFilter', 'change', () => renderClients(val('searchClients')));
-on('userStatusFilter', 'change', () => renderUsers(val('searchUsers')));
-on('userRoleFilter', 'change', () => renderUsers(val('searchUsers')));
-on('pendingTypeFilter', 'change', () => renderPending(val('searchPending')));
-on('editBizCountryFilter', 'change', () => renderEditBiz(val('searchEditBiz')));
-on('toggleReviewed', 'click', () => { State.showReviewed = !State.showReviewed; $('toggleReviewed').textContent = State.showReviewed ? '🙈 Hide Reviewed' : '👁️ Show Reviewed'; renderPending(val('searchPending')); });
-
-(function () {
-    const sel = $('editBizCountryFilter');
-    if (!sel) return;
-    COUNTRY_LIST.forEach(c => { const o = document.createElement('option'); o.value = c; o.textContent = c; sel.appendChild(o); });
-})();
-
-on('closeModal', 'click', closeModal);
-on('closeReasonModal', 'click', closeReasonModal);
-on('cancelReason', 'click', closeReasonModal);
-on('confirmReason', 'click', confirmSuspendFromModal);
-on('closeEditBizModal', 'click', () => $('editBizModal').classList.remove('open'));
-$('detailModal').addEventListener('click', e => { if (e.target.id === 'detailModal') closeModal(); });
-$('reasonModal').addEventListener('click', e => { if (e.target.id === 'reasonModal') closeReasonModal(); });
-$('directChatModal').addEventListener('click', e => { if (e.target.id === 'directChatModal') $('closeDirectChat').click(); });
-$('broadcastModal').addEventListener('click', e => { if (e.target.id === 'broadcastModal') $('closeBroadcast').click(); });
-
-on('diagnoseUsers', 'click', async () => {
-    showToast('🩺 Diagnosing user sources…', 'info', 1500);
-    USER_RESOLVED_SOURCE = null;
-    const users = await fetchUsers();
-    showToast(`✅ User source: ${USER_RESOLVED_SOURCE || 'unresolved'} · ${users.length} row(s)`, 'success', 4000);
-});
-on('showUserSource', 'click', () => { const el = $('userSourceInfo'); if (el) showToast(el.textContent, 'info', 3500); });
-on('diagnoseChat', 'click', async () => {
-    if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
-    showToast('🩺 Diagnosing chat…', 'info', 1200);
-    try {
-        const { data, error, count } = await sb.from('chat_messages').select('*', { count: 'exact', head: true });
-        if (error) throw error;
-        showToast(`✅ chat_messages reachable · ${count ?? 0} row(s)`, 'success', 4000);
-    } catch (e) { showToast('❌ Chat diagnose failed: ' + (e.message || 'unknown'), 'error', 5000); }
-});
-on('clearChatView', 'click', () => {
-    if (!confirm('Clear the local chat view? Messages stay in the database.')) return;
-    State.chat = []; renderChat();
-    showToast('🧹 Local chat view cleared', 'info', 2000);
-});
-on('exportTx', 'click', () => exportCSV('transactions', State.transactions));
-on('exportAgents', 'click', () => exportCSV('agents', State.agents));
-on('exportBusinesses', 'click', () => exportCSV('businesses', State.businesses));
-on('exportClients', 'click', () => exportCSV('clients', State.clients));
-on('exportUsers', 'click', () => exportCSV('users', State.users));
-on('exportPaybacks', 'click', () => exportCSV('paybacks', State.paybacks));
-on('exportSubs', 'click', () => exportCSV('subscribers', State.subscribers));
-on('showViolationLog', 'click', () => {
-    const all = [].concat(State.agents || [], State.businesses || [], State.clients || [], State.users || []);
-    const suspended = all.filter(r => isSuspended(r) && r.suspension_label);
-    if (!suspended.length) { showToast('✅ No violation records', 'info', 2200); return; }
-    openModal('📋 Violation Log', suspended.map(r => `
-        <div class="susp-history-item">
-            <strong>${escapeHTML(r.suspension_label)}</strong> — ${escapeHTML(accountTitle(r, 'agents'))}
-            <div class="sh-meta">${escapeHTML(r.suspension_notes || '')} · ${fmtDate(r.suspended_at)}</div>
-        </div>
-    `).join(''));
-});
-
-function exportCSV(name, rows) {
-    if (!rows || !rows.length) { showToast('⚠️ Nothing to export', 'warn', 2000); return; }
-    try {
-        const keys = Object.keys(rows[0]);
-        const csv = [keys.join(',')].concat(rows.map(r => keys.map(k => {
-            let v = r[k];
-            if (v && typeof v === 'object') v = JSON.stringify(v);
-            v = String(v ?? '').replace(/"/g, '""');
-            return /[",\n]/.test(v) ? `"${v}"` : v;
-        }).join(','))).join('\n');
-        const blob = new Blob([csv], { type: 'text/csv' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a'); a.href = url; a.download = `${name}_${Date.now()}.csv`; a.click();
-        URL.revokeObjectURL(url);
-        showToast(`⬇️ Exported ${name}.csv`, 'success', 2200);
-    } catch (e) { showToast('❌ Export failed: ' + e.message, 'error', 4000); }
-}
-
-/* Wire chat + approvals before boot */
-wireChatFeatures();
-
-/* Bootstrap */
-(async function boot() {
-    try {
-        const sdkOk = await ensureSupabaseSDK();
-        if (!sdkOk) { showToast('❌ Supabase SDK failed to load', 'error', 6000); setConnection('offline'); return; }
-        sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-        window.sb = sb;
-        setConnection('online');
-        markBootComplete();
-        touchLastUpdated();
-        await Promise.all([
-            loadTransactions(), loadAgents(), loadBusinesses(), loadClients(),
-            loadUsers(), loadComplaints(), loadPaybacks(), loadSubscribers(),
-            loadChat(), loadPendingItems(), loadAgentClients()
-        ]);
-        console.log('✅ AfriPay Admin Dashboard v2.9.2 booted');
-    } catch (e) {
-        console.error('❌ Boot failed:', e);
-        setConnection('offline');
-        showToast('❌ Boot failed: ' + (e.message || 'unknown error'), 'error', 6000);
+    const ok = await ensureSupabaseSDK();
+    if (!ok) {
+        if (window.__afripayFlagBoot) window.__afripayFlagBoot('Supabase SDK failed to load', 'Check network / CDN access.');
+        return;
     }
-})();
+    try {
+        sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    } catch (e) {
+        if (window.__afripayFlagBoot) window.__afripayFlagBoot('Could not create Supabase client', e.message);
+        return;
+    }
+
+    await refreshAll();
+    setupRealtime();
+    setConnection(State.realtimeConnected ? 'online' : 'online'); // data loaded = online regardless of realtime
+    markBootComplete();
+    touchLastUpdated();
+}
+
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+} else {
+    init();
+}
 </script>
 </body>
 </html>
