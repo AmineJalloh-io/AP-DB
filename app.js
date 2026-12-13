@@ -1,6 +1,7 @@
 /* =========================================================================
    AfriPay Admin Dashboard — v2.9.2
    Full JavaScript logic + 📱 SMS Broadcast mechanism
+   + ✅ Quick Pay business approval fix (approve → live + realtime)
    ========================================================================= */
 
 /* ---------- 1. BOOT ERROR HANDLING (runs immediately) ---------- */
@@ -482,42 +483,116 @@ async function approveAccount(type, id) {
     showToast('❌ Approve failed: ' + msg, 'error', 6500);
 }
 
-/* ---------- 9. PENDING ITEMS ---------- */
+/* ---------- 9. PENDING ITEMS (✅ QUICK PAY FIX) ---------- */
 async function approvePendingItem(id) {
     if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
     const item = State.pendingItems.find(p => String(p.id) === String(id));
     if (!item) { showToast('❌ Pending item not found', 'error'); return; }
-    const type  = normalizeType(item.type);
-    const table = { agent:'agents', business:'businesses', product:'products',
-                    service:'services', client:'clients' }[type];
-    if (!table) { showToast('❌ Unknown pending type: ' + type, 'error'); return; }
+    const type = normalizeType(item.type);
     const data = asObj(item.data);
-    const row  = Object.assign({}, data);
-    const mappings = { businessName: 'business_name', ownerName: 'owner_name', mobileMoney: 'mobile_money', businessType: 'business_type', isAgent: 'is_agent', countryCode: 'country_code' };
-    for (const [camel, snake] of Object.entries(mappings)) {
-        if (row[camel] !== undefined) {
-            if (row[snake] === undefined) row[snake] = row[camel];
-            delete row[camel];
-        }
-    }
+
     try {
-        await robustInsert(table, row);
-        try {
+        /* ---- BUSINESS / AGENT / CLIENT: copy to live table ---- */
+        if (type === 'agent' || type === 'business' || type === 'client') {
+            const table = { agent: 'agents', business: 'businesses', client: 'clients' }[type];
+            const row = Object.assign({}, data);
+
+            // Normalize camelCase → snake_case for common fields
+            const mappings = {
+                businessName: 'name', ownerName: 'owner_name',
+                mobileMoney: 'mobile_money', businessType: 'type',
+                isAgent: 'is_agent', countryCode: 'country_code',
+                contactPhone: 'contact', streetAddress: 'address',
+                bizName: 'name', bizContact: 'contact',
+                bizMobileMoney: 'mobile_money', bizType: 'type',
+                bizIcon: 'icon', bizCity: 'city', bizCountry: 'country',
+                bizAddress: 'address', bizWebsite: 'website'
+            };
+            for (const [camel, snake] of Object.entries(mappings)) {
+                if (row[camel] !== undefined) {
+                    if (row[snake] === undefined) row[snake] = row[camel];
+                    delete row[camel];
+                }
+            }
+
+            // Force active status so user app's status='active' filter matches
+            row.status = 'active';
+            if (row.approved === undefined) row.approved = true;
+            if (row.is_active === undefined) row.is_active = true;
+            if (row.approved_at === undefined) row.approved_at = new Date().toISOString();
+
+            // Business: ensure goods array exists (so Quick Pay can render items)
+            if (type === 'business' && !Array.isArray(row.goods)) {
+                row.goods = Array.isArray(data.goods) ? data.goods : [];
+            }
+
+            await robustInsert(table, row);
+
+            // If the business came in with products/services, merge them into goods
+            if (type === 'business' && Array.isArray(data.products) && data.products.length) {
+                const merged = (Array.isArray(row.goods) ? row.goods : []).concat(data.products);
+                try {
+                    await sb.from('businesses').update({ goods: merged }).eq('name', row.name);
+                } catch (e) { console.warn('merge products failed:', e.message); }
+            }
+
+            try {
+                await sb.from('pending_items').update({ status: 'approved', reviewed_at: new Date().toISOString() }).eq('id', id);
+            } catch (e) { console.warn('pending_items update failed:', e.message); }
+            item.status = 'approved';
+
+            // Refresh the affected list
+            if (type === 'agent')    { State.agents     = await fetchAgents();     renderAgents(val('searchAgents')); }
+            if (type === 'business') { State.businesses = await fetchBusinesses(); renderBusinesses(val('searchBusinesses')); renderEditBiz(val('searchEditBiz')); }
+            if (type === 'client')   { State.clients    = await fetchClients();    renderClients(val('searchClients')); }
+        }
+
+        /* ---- PRODUCT / SERVICE: append to parent business's goods array ---- */
+        else if (type === 'product' || type === 'service') {
+            const bizRef = data.business_name || data.businessName || data.biz_name || data.business || data.business_id;
+            if (!bizRef) throw new Error('Product missing business reference');
+
+            let bizRow = null;
+            if (typeof bizRef === 'number' || /^\d+$/.test(String(bizRef))) {
+                const { data: rows } = await sb.from('businesses').select('*').eq('id', bizRef).limit(1);
+                bizRow = rows && rows[0];
+            }
+            if (!bizRow) {
+                const { data: rows } = await sb.from('businesses').select('*').ilike('name', bizRef).limit(1);
+                bizRow = rows && rows[0];
+            }
+            if (!bizRow) throw new Error('Parent business not found: ' + bizRef);
+
+            const goods = Array.isArray(bizRow.goods) ? bizRow.goods.slice() : [];
+            goods.push({
+                name: data.name || data.product_name || data.title || '(unnamed)',
+                price: data.price || 0,
+                category: data.category || type,
+                kind: type,
+                quality: data.quality || 'Standard',
+                icon: data.icon || '📦',
+                image: data.image || null,
+                quantity: data.quantity || 1
+            });
+
+            const { error: upErr } = await sb.from('businesses').update({ goods }).eq('id', bizRow.id);
+            if (upErr) throw upErr;
+
             await sb.from('pending_items').update({ status: 'approved', reviewed_at: new Date().toISOString() }).eq('id', id);
-        } catch (e) { console.warn('pending_items update failed:', e.message); }
-        item.status = 'approved';
+            item.status = 'approved';
+            State.businesses = await fetchBusinesses();
+            renderBusinesses(val('searchBusinesses'));
+            renderEditBiz(val('searchEditBiz'));
+        }
+
         renderPending(val('searchPending'));
-        if (type === 'agent')    { State.agents     = await fetchAgents();     renderAgents(val('searchAgents')); }
-        if (type === 'business') { State.businesses = await fetchBusinesses(); renderBusinesses(val('searchBusinesses')); }
-        if (type === 'client')   { State.clients    = await fetchClients();    renderClients(val('searchClients')); }
         updateKPIs(); touchLastUpdated();
-        showToast(`✅ Approved → ${table}`, 'success', 3200);
+        showToast(`✅ Approved — now live in Quick Pay`, 'success', 3200);
     } catch (e) {
         logError('approvePendingItem', e);
         let msg = e?.message || 'unknown error';
-        if (e?.code === '42501') msg = `RLS denied INSERT on "${table}".`;
-        if (e?.code === '23502') msg = `NOT NULL violation on "${table}": ${e.details || msg}`;
-        if (e?.code === '23505') msg = `Duplicate row in "${table}": ${e.details || msg}`;
+        if (e?.code === '42501') msg = 'RLS denied INSERT/UPDATE — check table policies.';
+        if (e?.code === '23502') msg = `NOT NULL violation: ${e.details || msg}`;
         showToast('❌ Approve failed: ' + msg, 'error', 7000);
     }
 }
@@ -868,6 +943,7 @@ function renderBusinesses(filter = '') {
     wrap.innerHTML = items.map(b => {
         const suspended = isSuspended(b);
         const pending = isPendingApproval('businesses', b);
+        const goodsCount = Array.isArray(b.goods) ? b.goods.length : 0;
         return `<div class="list-row ${suspended ? 'suspended' : ''}" data-row-id="${safeId(b.id)}">
             <div class="row-avatar ${suspended ? 'susp' : ''}" style="${suspended ? '' : 'background:#fef4e6;color:#c97e2a;'}">${escapeHTML(b.icon || b.emoji || '🏪')}</div>
             <div class="row-main">
@@ -878,6 +954,7 @@ function renderBusinesses(filter = '') {
                     ${pending ? '<span class="badge orange">⏳ Pending</span>' : ''}
                     <span class="badge blue">🏷️ ${escapeHTML(b.type || b.business_type || 'Other')}</span>
                     <span class="badge gray">📍 ${escapeHTML(b.city || '—')}</span>
+                    <span class="badge purple">📦 ${goodsCount} item${goodsCount === 1 ? '' : 's'}</span>
                 </div>
             </div>
             <div class="row-actions">
@@ -1531,7 +1608,7 @@ async function sendChatBroadcast() {
     closeBroadcastModal();
 }
 
-/* ---------- 18. 📱 SMS BROADCAST (NEW) ---------- */
+/* ---------- 18. 📱 SMS BROADCAST ---------- */
 const SMS_CTX = { audience: null, selected: false };
 let SMS_POPUP_TIMEOUT = null;
 
@@ -1569,7 +1646,8 @@ function openSmsBroadcast() {
     document.querySelectorAll('#smsAudienceGrid .reason-option').forEach(o => o.classList.remove('selected'));
     SMS_CTX.audience = null; SMS_CTX.selected = false;
     updateSmsPreview('');
-    $('sppTime').textContent = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+    const spp = $('sppTime');
+    if (spp) spp.textContent = new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
 }
 function closeSmsBroadcast() {
     const m = $('smsBroadcastModal');
@@ -1609,7 +1687,6 @@ async function sendSmsBroadcast() {
         sent_at: new Date().toISOString(), sent_by: 'admin'
     };
     try {
-        // 1. Insert broadcast record (with fallback tables)
         let broadcastId = null;
         try {
             const { data, error } = await sb.from('broadcast_sms').insert(payload).select();
@@ -1624,8 +1701,6 @@ async function sendSmsBroadcast() {
                 } catch (_) {}
             }
         }
-
-        // 2. Per-recipient delivery rows (best-effort)
         try {
             const rows = [];
             const pushRows = (arr, type) => {
@@ -1648,15 +1723,11 @@ async function sendSmsBroadcast() {
                 try { await sb.from('sms_deliveries').insert(rows.slice(i, i + 200)); } catch (_) {}
             }
         } catch (e) { console.warn('delivery rows failed:', e); }
-
-        // 3. Trigger the Edge Function that talks to the SMS gateway
         try {
             await sb.functions.invoke('send-sms', {
                 body: { broadcast_id: broadcastId, audience, message, popup, urgent, recipient_count: rec.count }
             });
         } catch (e) { console.warn('Edge Function "send-sms" not deployed:', e.message); }
-
-        // 4. Show the Messenger-style pop-up preview right here on the admin
         if (popup) showSmsPopupPreview(message);
         showToast(`📱 SMS queued for ${rec.count} ${audience} (${rec.reachable} with phone)`, 'success', 4000);
         touchLastUpdated();
@@ -1771,10 +1842,11 @@ function exportCSV(rows, filename) {
     showToast(`⬇️ Exported ${rows.length} rows`, 'success', 2400);
 }
 
-/* ---------- 21. REALTIME ---------- */
+/* ---------- 21. REALTIME (✅ QUICK PAY FIX) ---------- */
 function subscribeRealtime() {
     if (!sb) return;
     try {
+        // Chat
         const chatChannel = sb.channel('chat_live')
             .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, payload => {
                 State.chat.push(payload.new);
@@ -1789,13 +1861,33 @@ function subscribeRealtime() {
             });
         State.channels.push(chatChannel);
 
+        // ✅ NEW: businesses — auto-refresh when a business is added/approved/edited
+        const bizChannel = sb.channel('admin_businesses_live')
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'businesses' }, async () => {
+                State.businesses = await fetchBusinesses();
+                renderBusinesses(val('searchBusinesses'));
+                renderEditBiz(val('searchEditBiz'));
+                updateKPIs();
+                touchLastUpdated();
+            })
+            .subscribe();
+        State.channels.push(bizChannel);
+
+        // ✅ NEW: pending items — auto-update approvals count
+        const pendingChannel = sb.channel('admin_pending_live')
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'pending_items' }, async () => {
+                State.pendingItems = await fetchPendingItems();
+                renderPending(val('searchPending'));
+                updateKPIs();
+            })
+            .subscribe();
+        State.channels.push(pendingChannel);
+
         // SMS realtime — admin sees the same pop-up users get
         const smsChannel = sb.channel('sms_live')
             .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcast_sms' }, payload => {
                 const b = payload.new;
-                if (b && b.popup) {
-                    showSmsPopupPreview(`[${b.audience}] ${b.message}`);
-                }
+                if (b && b.popup) showSmsPopupPreview(`[${b.audience}] ${b.message}`);
             })
             .subscribe();
         State.channels.push(smsChannel);
@@ -1858,10 +1950,8 @@ function switchTab(tab) {
 
 /* ---------- 24. EVENT WIRING ---------- */
 function wireEvents() {
-    // Tabs
     document.querySelectorAll('.tab-btn').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
-    // Modals close
     on('closeModal', 'click', () => $('detailModal').classList.remove('open'));
     on('closeReasonModal', 'click', closeReasonModal);
     on('cancelReason', 'click', closeReasonModal);
@@ -1874,12 +1964,10 @@ function wireEvents() {
     on('closeSmsBroadcast', 'click', closeSmsBroadcast);
     on('cancelSmsBroadcast', 'click', closeSmsBroadcast);
 
-    // Header buttons
     on('globalRefreshBtn', 'click', refreshAll);
     on('diagnoseUsers', 'click', diagnoseUsers);
     on('approveHeaderBtn', 'click', () => switchTab('approvals'));
 
-    // Broadcast dropdown
     const bcMenu = $('headerBroadcastMenu');
     on('headerBroadcastBtn', 'click', e => { e.stopPropagation(); bcMenu.classList.toggle('open'); });
     document.addEventListener('click', e => { if (bcMenu && !bcMenu.contains(e.target) && e.target !== $('headerBroadcastBtn')) bcMenu.classList.remove('open'); });
@@ -1893,10 +1981,8 @@ function wireEvents() {
         });
     });
 
-    // SMS button (NEW)
     on('headerSmsBtn', 'click', openSmsBroadcast);
 
-    // Refresh buttons
     on('refreshTx', 'click', async () => { setTxLoadStatus('Loading…'); State.transactions = await fetchTransactions(); renderTransactions(val('searchTx')); updateKPIs(); touchLastUpdated(); });
     on('refreshAgents', 'click', async () => { State.agents = await fetchAgents(); renderAgents(val('searchAgents')); updateKPIs(); touchLastUpdated(); });
     on('refreshBusinesses', 'click', async () => { State.businesses = await fetchBusinesses(); renderBusinesses(val('searchBusinesses')); renderEditBiz(val('searchEditBiz')); updateKPIs(); touchLastUpdated(); });
@@ -1910,7 +1996,6 @@ function wireEvents() {
     on('refreshSubs', 'click', async () => { State.subscribers = await fetchSubscribers(); renderSubs(val('searchSubs')); updateKPIs(); touchLastUpdated(); });
     on('refreshChat', 'click', async () => { const c = await fetchChat(); if (c) State.chat = c; renderChat(); touchLastUpdated(); });
 
-    // Search & filters
     on('searchTx', 'input', e => renderTransactions(e.target.value));
     on('searchAgents', 'input', e => renderAgents(e.target.value));
     on('agentStatusFilter', 'change', () => renderAgents(val('searchAgents')));
@@ -1930,18 +2015,15 @@ function wireEvents() {
     on('searchPaybacks', 'input', e => renderPaybacks(e.target.value));
     on('searchSubs', 'input', e => renderSubs(e.target.value));
 
-    // Toggle reviewed
     on('toggleReviewed', 'click', () => {
         State.showReviewed = !State.showReviewed;
         $('toggleReviewed').textContent = State.showReviewed ? '🙈 Hide Reviewed' : '👁️ Show Reviewed';
         renderPending(val('searchPending'));
     });
 
-    // User source / violation log
     on('showUserSource', 'click', showUserSource);
     on('showViolationLog', 'click', showViolationLog);
 
-    // CSV export
     on('exportTx', 'click', () => exportCSV(State.transactions, 'transactions.csv'));
     on('exportAgents', 'click', () => exportCSV(State.agents, 'agents.csv'));
     on('exportBusinesses', 'click', () => exportCSV(State.businesses, 'businesses.csv'));
@@ -1950,15 +2032,12 @@ function wireEvents() {
     on('exportPaybacks', 'click', () => exportCSV(State.paybacks, 'paybacks.csv'));
     on('exportSubs', 'click', () => exportCSV(State.subscribers, 'subscribers.csv'));
 
-    // Chat
     on('diagnoseChat', 'click', diagnoseChat);
     on('clearChatView', 'click', () => { State.chat = []; renderChat(); });
 
-    // Direct chat send
     on('directChatSend', 'click', sendDirectChat);
     on('directChatInput', 'keydown', e => { if (e.key === 'Enter') { e.preventDefault(); sendDirectChat(); } });
 
-    // Chat broadcast send
     on('sendBroadcast', 'click', sendChatBroadcast);
     on('broadcastMessage', 'input', e => { $('sendBroadcast').disabled = !(BROADCAST_CTX.audience && e.target.value.trim()); });
     document.querySelectorAll('#broadcastAudienceGrid .reason-option').forEach(opt => {
@@ -1974,7 +2053,6 @@ function wireEvents() {
         });
     });
 
-    // SMS audience & preview
     document.querySelectorAll('#smsAudienceGrid .reason-option').forEach(opt => {
         opt.addEventListener('click', () => {
             document.querySelectorAll('#smsAudienceGrid .reason-option').forEach(o => o.classList.remove('selected'));
@@ -2000,40 +2078,27 @@ function wireEvents() {
             }
         });
     });
-
-    // Edit Biz
-    on('ebSave', 'click', saveEditBiz);
-    on('ebDelete', 'click', deleteEditBiz);
-    on('ebAddProduct', 'click', addProductRow);
-    on('ebReload', 'click', () => location.reload());
 }
 
-/* ---------- 25. INIT ---------- */
-async function init() {
-    populateCountrySelects();
-    wireEvents();
-
-    const ok = await ensureSupabaseSDK();
-    if (!ok) {
-        window.__afripayFlagBoot && window.__afripayFlagBoot('Supabase SDK failed to load', 'Check your network connection.');
-        setConnection('offline');
-        return;
-    }
+/* ---------- 25. BOOT ---------- */
+(async function boot() {
     try {
-        sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-            auth: { persistSession: false }
-        });
+        if (!window.supabase || typeof window.supabase.createClient !== 'function') {
+            await ensureSupabaseSDK();
+        }
+        if (window.supabase && typeof window.supabase.createClient === 'function') {
+            sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+        } else {
+            window.__afripayFlagBoot && window.__afripayFlagBoot('Supabase SDK failed to load', 'Check your internet connection.');
+            return;
+        }
+        populateCountrySelects();
+        wireEvents();
+        await loadAll();
+        subscribeRealtime();
+        markBootComplete();
     } catch (e) {
-        window.__afripayFlagBoot && window.__afripayFlagBoot('Supabase init failed', e.message);
-        setConnection('offline');
-        return;
+        console.error('boot failed:', e);
+        window.__afripayFlagBoot && window.__afripayFlagBoot('Boot failed', e.message || String(e));
     }
-
-    await loadAll();
-    subscribeRealtime();
-    console.log('%c🏷️ AfriPay Admin v2.9.2 — SMS Broadcast integrated',
-        'background:#0f2b3d;color:#FFD966;padding:4px 10px;border-radius:4px;font-weight:bold;font-size:13px');
-}
-
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
-else init();
+})();
