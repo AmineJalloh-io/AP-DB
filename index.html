@@ -8,6 +8,7 @@
 <meta http-equiv="Expires" content="0" />
 <title>AfriPay | Admin Dashboard — Real-Time v2.9.2</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><circle cx='50' cy='50' r='44' fill='%230a2b3c'/><text x='50' y='62' text-anchor='middle' font-family='Arial Black' font-size='40' font-weight='900' fill='%23FFD966'>AP</text></svg>">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -38,7 +39,6 @@
                     <button class="hbm-item hbm-all" data-aud="all"><span class="hbm-icon">🌍</span> Everyone</button>
                 </div>
             </div>
-            <!-- 📱 NEW: SMS Blast button -->
             <button class="btn-mini red" id="headerSmsBtn" style="height:32px;">📱 SMS Blast</button>
             <div class="connection-status"><span class="conn-dot" id="connDot"></span><span id="connText">Connecting…</span></div>
             <div class="clock" id="clock">--:--:--</div>
@@ -330,6 +330,13 @@
                 <label>👤 Owner Name (optional)</label>
                 <input type="text" id="ebOwnerName" placeholder="Owner full name" />
             </div>
+
+            <!-- ✅ NEW: Local Agent selector -->
+            <div class="edit-field full">
+                <label>🧑‍💼 Local Agent (fulfills this business's orders) *</label>
+                <select id="ebLocalAgent"></select>
+                <div style="font-size:.68rem;color:#7f8c8d;margin-top:3px;">When a user picks a product from this business in Quick Pay, the form auto-locks to this agent.</div>
+            </div>
         </div>
 
         <div class="product-editor">
@@ -383,96 +390,71 @@
         <div class="reason-grid" id="broadcastAudienceGrid" style="grid-template-columns:1fr 1fr;">
             <label class="reason-option" data-aud="agents"><input type="radio" name="broadcastAud" value="agents" /><span class="reason-opt-icon">🏢</span><div class="reason-opt-body"><div class="reason-opt-title">Agents</div><div class="reason-opt-desc">All registered agents</div></div></label>
             <label class="reason-option" data-aud="users"><input type="radio" name="broadcastAud" value="users" /><span class="reason-opt-icon">🧑</span><div class="reason-opt-body"><div class="reason-opt-title">Users</div><div class="reason-opt-desc">All registered users</div></div></label>
-            <label class="reason-option" data-aud="businesses"><input type="radio" name="broadcastAud" value="businesses" /><span class="reason-opt-icon">🏪</span><div class="reason-opt-body"><div class="reason-opt-title">Businesses</div><div class="reason-opt-desc">All registered businesses</div></div></label>
-            <label class="reason-option" data-aud="clients"><input type="radio" name="broadcastAud" value="clients" /><span class="reason-opt-icon">👥</span><div class="reason-opt-body"><div class="reason-opt-title">Clients</div><div class="reason-opt-desc">All registered clients</div></div></label>
-            <label class="reason-option" data-aud="all" style="grid-column:span 2;"><input type="radio" name="broadcastAud" value="all" /><span class="reason-opt-icon">🌍</span><div class="reason-opt-body"><div class="reason-opt-title">Everyone</div><div class="reason-opt-desc">All agents, users, businesses, and clients</div></div></label>
+            <label class="reason-option" data-aud="businesses"><input type="radio" name="broadcastAud" value="businesses" /><span class="reason-opt-icon">🏪</span><div class="reason-opt-body"><div class="reason-opt-title">Businesses</div><div class="reason-opt-desc">All approved businesses</div></div></label>
+            <label class="reason-option" data-aud="clients"><input type="radio" name="broadcastAud" value="clients" /><span class="reason-opt-icon">👥</span><div class="reason-opt-body"><div class="reason-opt-title">Clients</div><div class="reason-opt-desc">All clients</div></div></label>
         </div>
 
-        <div style="display:flex;gap:0.5rem;align-items:center;margin:0.4rem 0 0.6rem;">
-            <span class="pending-info" id="broadcastRecipientCount" style="background:#eef7ff;">— recipients</span>
-            <label style="font-size:0.72rem;color:#7f8c8d;display:flex;align-items:center;gap:4px;">
-                <input type="checkbox" id="broadcastAsNotification" /> Mark as notification (📢)
-            </label>
-        </div>
+        <label style="font-size:0.72rem;font-weight:700;color:#7f8c8d;text-transform:uppercase;letter-spacing:0.3px;margin-top:0.7rem;display:block;">2. Compose Message</label>
+        <textarea id="broadcastMessage" placeholder="Type your message…" style="width:100%;min-height:100px;padding:0.6rem;border-radius:0.6rem;border:1.5px solid #e0e8f0;font-family:inherit;font-size:0.85rem;resize:vertical;"></textarea>
 
-        <label style="font-size:0.72rem;font-weight:700;color:#7f8c8d;text-transform:uppercase;letter-spacing:0.3px;">2. Message</label>
-        <textarea class="reason-note" id="broadcastMessage" placeholder="Type your announcement or notification…" style="min-height:100px;"></textarea>
+        <div style="font-size:0.72rem;color:#7f8c8d;margin-top:0.5rem;" id="broadcastRecipientCount">— recipients</div>
 
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:1rem;gap:0.5rem;flex-wrap:wrap;">
-            <span style="font-size:0.7rem;color:#95a5a6;">Broadcasts are sent instantly to all selected accounts.</span>
-            <div style="display:flex;gap:0.5rem;">
-                <button class="btn-mini" id="cancelBroadcast" style="height:34px;">Cancel</button>
-                <button class="btn-mini green" id="sendBroadcast" style="height:34px;" disabled>📤 Send Broadcast</button>
-            </div>
+        <label style="display:flex;align-items:center;gap:0.5rem;margin-top:0.6rem;font-size:0.82rem;color:#1e3b4a;">
+            <input type="checkbox" id="broadcastAsNotification" style="accent-color:#2c7da0;transform:scale(1.1);" />
+            Send as 📢 notification
+        </label>
+
+        <div style="display:flex;justify-content:flex-end;gap:0.5rem;margin-top:1rem;">
+            <button class="btn-mini" id="cancelBroadcast">Cancel</button>
+            <button class="btn-mini green" id="sendBroadcast" disabled>📤 Send Broadcast</button>
         </div>
-        <div class="modal-footnote">💡 Each recipient gets their own row, so read receipts and replies stay isolated.</div>
     </div>
 </div>
 
-<!-- ===== 📱 NEW: SMS BROADCAST MODAL ===== -->
+<!-- ===== SMS BROADCAST MODAL ===== -->
 <div class="modal" id="smsBroadcastModal">
-    <div class="modal-card sms-modal-card">
+    <div class="modal-card" style="max-width:640px;">
         <button class="modal-close" id="closeSmsBroadcast">✕</button>
-        <h3>📱 SMS Broadcast — Pop-up Style</h3>
-        <p style="font-size:.8rem;color:#7f8c8d;margin-bottom:.7rem;">
-            Send an SMS to every selected account. Recipients see it as a <strong>pop-up notification</strong> on their phone — exactly like a Messenger or Facebook alert.
+        <h3>📱 SMS Blast</h3>
+        <p style="font-size:0.8rem;color:#7f8c8d;margin-bottom:0.7rem;">
+            Send an SMS to a group of accounts. Only accounts with a phone number will receive it.
         </p>
 
-        <label style="font-size:.72rem;font-weight:700;color:#7f8c8d;text-transform:uppercase;letter-spacing:.3px;">1. Choose Audience</label>
+        <label style="font-size:0.72rem;font-weight:700;color:#7f8c8d;text-transform:uppercase;letter-spacing:0.3px;">1. Choose Audience</label>
         <div class="reason-grid" id="smsAudienceGrid" style="grid-template-columns:1fr 1fr;">
             <label class="reason-option" data-aud="agents"><input type="radio" name="smsAud" value="agents" /><span class="reason-opt-icon">🏢</span><div class="reason-opt-body"><div class="reason-opt-title">Agents</div><div class="reason-opt-desc">All registered agents</div></div></label>
             <label class="reason-option" data-aud="users"><input type="radio" name="smsAud" value="users" /><span class="reason-opt-icon">🧑</span><div class="reason-opt-body"><div class="reason-opt-title">Users</div><div class="reason-opt-desc">All registered users</div></div></label>
-            <label class="reason-option" data-aud="businesses"><input type="radio" name="smsAud" value="businesses" /><span class="reason-opt-icon">🏪</span><div class="reason-opt-body"><div class="reason-opt-title">Businesses</div><div class="reason-opt-desc">All registered businesses</div></div></label>
-            <label class="reason-option" data-aud="clients"><input type="radio" name="smsAud" value="clients" /><span class="reason-opt-icon">👥</span><div class="reason-opt-body"><div class="reason-opt-title">Clients</div><div class="reason-opt-desc">All registered clients</div></div></label>
-            <label class="reason-option" data-aud="all" style="grid-column:span 2;"><input type="radio" name="smsAud" value="all" /><span class="reason-opt-icon">🌍</span><div class="reason-opt-body"><div class="reason-opt-title">Everyone</div><div class="reason-opt-desc">All agents + users + businesses + clients</div></div></label>
+            <label class="reason-option" data-aud="businesses"><input type="radio" name="smsAud" value="businesses" /><span class="reason-opt-icon">🏪</span><div class="reason-opt-body"><div class="reason-opt-title">Businesses</div><div class="reason-opt-desc">All approved businesses</div></div></label>
+            <label class="reason-option" data-aud="clients"><input type="radio" name="smsAud" value="clients" /><span class="reason-opt-icon">👥</span><div class="reason-opt-body"><div class="reason-opt-title">Clients</div><div class="reason-opt-desc">All clients</div></div></label>
+            <label class="reason-option" data-aud="all"><input type="radio" name="smsAud" value="all" /><span class="reason-opt-icon">🌍</span><div class="reason-opt-body"><div class="reason-opt-title">Everyone</div><div class="reason-opt-desc">All groups combined</div></div></label>
         </div>
 
-        <div class="sms-recipient-preview" id="smsRecipientPreview">
-            <span class="sr-icon">📱</span>
-            <div class="sr-body">
-                <div class="sr-label">Recipients</div>
-                <div class="sr-value" id="smsRecipientCount">—</div>
-                <div class="sr-sub" id="smsRecipientSub">Select an audience to see count</div>
-            </div>
-        </div>
+        <div style="font-size:0.72rem;color:#7f8c8d;margin-top:0.5rem;" id="smsRecipientCount">—</div>
+        <div style="font-size:0.7rem;color:#2c7da0;" id="smsRecipientSub">Select an audience to see count</div>
 
-        <label style="font-size:.72rem;font-weight:700;color:#7f8c8d;text-transform:uppercase;letter-spacing:.3px;">2. Message</label>
-        <textarea class="reason-note" id="smsMessage" placeholder="Type your SMS message…" style="min-height:90px;" maxlength="1000"></textarea>
-        <div class="sms-char-counter" id="smsCharCounter">
+        <label style="font-size:0.72rem;font-weight:700;color:#7f8c8d;text-transform:uppercase;letter-spacing:0.3px;margin-top:0.7rem;display:block;">2. Message</label>
+        <textarea id="smsMessage" placeholder="Type your SMS…" style="width:100%;min-height:100px;padding:0.6rem;border-radius:0.6rem;border:1.5px solid #e0e8f0;font-family:inherit;font-size:0.85rem;resize:vertical;"></textarea>
+        <div style="display:flex;justify-content:space-between;font-size:0.72rem;color:#7f8c8d;margin-top:0.3rem;">
             <span id="smsCharInfo">0 characters</span>
-            <span class="scc-segments" id="smsSegments">1 SMS</span>
+            <span id="smsSegments">1 SMS</span>
         </div>
 
-        <div class="sms-toggles">
-            <label class="sms-toggle on" id="smsPopupToggle"><input type="checkbox" id="smsPopupCheckbox" checked /> 🔔 Show as pop-up notification</label>
-            <label class="sms-toggle" id="smsUrgentToggle"><input type="checkbox" id="smsUrgentCheckbox" /> ⚡ Urgent (override DND)</label>
-            <label class="sms-toggle on" id="smsPreviewToggle"><input type="checkbox" id="smsPreviewCheckbox" checked /> 👁️ Live preview</label>
-        </div>
+        <label class="sms-toggle" style="display:flex;align-items:center;gap:0.5rem;margin-top:0.6rem;font-size:0.82rem;color:#1e3b4a;">
+            <input type="checkbox" id="smsPopupCheckbox" style="accent-color:#2c7da0;transform:scale(1.1);" />
+            Show as pop-up notification
+        </label>
+        <label class="sms-toggle" style="display:flex;align-items:center;gap:0.5rem;margin-top:0.4rem;font-size:0.82rem;color:#1e3b4a;">
+            <input type="checkbox" id="smsUrgentCheckbox" style="accent-color:#e74c3c;transform:scale(1.1);" />
+            Mark as urgent
+        </label>
 
-        <div class="sms-preview-phone" id="smsPreviewPhone">
-            <div class="spp-statusbar"><span>AfriPay</span><span id="sppTime">--:--</span></div>
-            <div class="spp-notif">
-                <div class="spp-notif-head"><span class="spp-app-icon">AP</span><span>AfriPay · now</span></div>
-                <div class="spp-notif-title" id="sppNotifTitle">AfriPay Admin</div>
-                <div class="spp-notif-body" id="sppNotifBody">Your message will appear here…</div>
-                <div class="spp-notif-time" id="sppNotifTime">just now</div>
-            </div>
+        <div style="display:flex;justify-content:flex-end;gap:0.5rem;margin-top:1rem;">
+            <button class="btn-mini" id="cancelSmsBroadcast">Cancel</button>
+            <button class="btn-mini red" id="sendSmsBroadcast" disabled>📤 Send SMS</button>
         </div>
-
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:1rem;gap:.5rem;flex-wrap:wrap;">
-            <span style="font-size:.7rem;color:#95a5a6;">SMS is delivered via your gateway (Twilio / Africa's Talking) through a Supabase Edge Function.</span>
-            <div style="display:flex;gap:.5rem;">
-                <button class="btn-mini" id="cancelSmsBroadcast" style="height:34px;">Cancel</button>
-                <button class="btn-mini red" id="sendSmsBroadcast" style="height:34px;" disabled>📤 Send SMS</button>
-            </div>
-        </div>
-        <div class="modal-footnote">💡 Each recipient gets a unique delivery row, so pop-up read receipts stay isolated. The admin also sees a live pop-up preview after sending.</div>
     </div>
 </div>
 
-<div class="toast" id="toast"></div>
-
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2?v=2.4"></script>
-<script src="app.js" defer></script>
+<script src="app.js"></script>
 </body>
 </html>
