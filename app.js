@@ -1,10 +1,9 @@
 /* =========================================================================
    AfriPay Admin Dashboard — v2.9.2
-   Full JavaScript logic + 📱 SMS Broadcast mechanism
-   + ✅ Quick Pay business approval fix (approve → live + realtime)
+   Full JavaScript logic + 📱 SMS Broadcast + ✅ Local Agent integration
    ========================================================================= */
 
-/* ---------- 1. BOOT ERROR HANDLING (runs immediately) ---------- */
+/* ---------- 1. BOOT ERROR HANDLING ---------- */
 (function clearStaleBanner() {
     const box = document.getElementById('bootError');
     if (box) { box.style.display = 'none'; box.innerHTML = ''; box.removeAttribute('data-count'); }
@@ -483,7 +482,7 @@ async function approveAccount(type, id) {
     showToast('❌ Approve failed: ' + msg, 'error', 6500);
 }
 
-/* ---------- 9. PENDING ITEMS (✅ QUICK PAY FIX) ---------- */
+/* ---------- 9. PENDING ITEMS ---------- */
 async function approvePendingItem(id) {
     if (!sb) { showToast('❌ Supabase not configured', 'error'); return; }
     const item = State.pendingItems.find(p => String(p.id) === String(id));
@@ -492,12 +491,10 @@ async function approvePendingItem(id) {
     const data = asObj(item.data);
 
     try {
-        /* ---- BUSINESS / AGENT / CLIENT: copy to live table ---- */
         if (type === 'agent' || type === 'business' || type === 'client') {
             const table = { agent: 'agents', business: 'businesses', client: 'clients' }[type];
             const row = Object.assign({}, data);
 
-            // Normalize camelCase → snake_case for common fields
             const mappings = {
                 businessName: 'name', ownerName: 'owner_name',
                 mobileMoney: 'mobile_money', businessType: 'type',
@@ -515,20 +512,17 @@ async function approvePendingItem(id) {
                 }
             }
 
-            // Force active status so user app's status='active' filter matches
             row.status = 'active';
             if (row.approved === undefined) row.approved = true;
             if (row.is_active === undefined) row.is_active = true;
             if (row.approved_at === undefined) row.approved_at = new Date().toISOString();
 
-            // Business: ensure goods array exists (so Quick Pay can render items)
             if (type === 'business' && !Array.isArray(row.goods)) {
                 row.goods = Array.isArray(data.goods) ? data.goods : [];
             }
 
             await robustInsert(table, row);
 
-            // If the business came in with products/services, merge them into goods
             if (type === 'business' && Array.isArray(data.products) && data.products.length) {
                 const merged = (Array.isArray(row.goods) ? row.goods : []).concat(data.products);
                 try {
@@ -536,18 +530,35 @@ async function approvePendingItem(id) {
                 } catch (e) { console.warn('merge products failed:', e.message); }
             }
 
+            // ✅ Auto-assign local agent if the pending data has one
+            if (type === 'business') {
+                const bizName = row.name || row.business_name;
+                const laId = data.local_agent_id || data.agent_id || null;
+                if (laId) {
+                    const { data: agentRow } = await sb.from('agents').select('id').eq('id', laId).limit(1);
+                    if (agentRow && agentRow[0]) {
+                        await sb.from('businesses').update({ local_agent_id: laId, agent_id: laId }).ilike('name', bizName);
+                    }
+                } else {
+                    const moneyPhone = row.mobile_money || row.contact;
+                    if (moneyPhone) {
+                        const { data: agentRow } = await sb.from('agents').select('id').eq('mobile_money', moneyPhone).limit(1);
+                        if (agentRow && agentRow[0]) {
+                            await sb.from('businesses').update({ local_agent_id: agentRow[0].id, agent_id: agentRow[0].id }).ilike('name', bizName);
+                        }
+                    }
+                }
+            }
+
             try {
                 await sb.from('pending_items').update({ status: 'approved', reviewed_at: new Date().toISOString() }).eq('id', id);
             } catch (e) { console.warn('pending_items update failed:', e.message); }
             item.status = 'approved';
 
-            // Refresh the affected list
             if (type === 'agent')    { State.agents     = await fetchAgents();     renderAgents(val('searchAgents')); }
             if (type === 'business') { State.businesses = await fetchBusinesses(); renderBusinesses(val('searchBusinesses')); renderEditBiz(val('searchEditBiz')); }
             if (type === 'client')   { State.clients    = await fetchClients();    renderClients(val('searchClients')); }
         }
-
-        /* ---- PRODUCT / SERVICE: append to parent business's goods array ---- */
         else if (type === 'product' || type === 'service') {
             const bizRef = data.business_name || data.businessName || data.biz_name || data.business || data.business_id;
             if (!bizRef) throw new Error('Product missing business reference');
@@ -1491,6 +1502,17 @@ function openEditBiz(id) {
     $('ebWebsite').value = b.website || '';
     $('ebPin').value = b.pin || '';
     $('ebOwnerName').value = b.owner_name || '';
+
+    // ✅ Populate local agent dropdown
+    const laSel = $('ebLocalAgent');
+    if (laSel) {
+        laSel.innerHTML = '<option value="">— Select local agent —</option>' +
+            (State.agents || []).map(a =>
+                `<option value="${escapeHTML(a.id)}">${escapeHTML(a.business_name || a.owner_name || 'Agent')} · ${escapeHTML(a.city || '')} · ${escapeHTML(a.mobile_money || '')}</option>`
+            ).join('');
+        laSel.value = b.local_agent_id || b.agent_id || '';
+    }
+
     renderProductRows();
     $('editBizModalTitle').textContent = `✏️ Edit Business — ${b.name || b.business_name || ''}`;
     $('editBizModal').classList.add('open');
@@ -1517,7 +1539,10 @@ async function saveEditBiz() {
         website: $('ebWebsite').value.trim() || null,
         pin: $('ebPin').value || null,
         owner_name: $('ebOwnerName').value.trim() || null,
-        goods: EditBizCtx.products
+        goods: EditBizCtx.products,
+        // ✅ Persist the local agent link
+        local_agent_id: $('ebLocalAgent')?.value || null,
+        agent_id:       $('ebLocalAgent')?.value || null
     };
     const btn = $('ebSave');
     btn.disabled = true; btn.textContent = '⏳ Saving…';
@@ -1608,7 +1633,7 @@ async function sendChatBroadcast() {
     closeBroadcastModal();
 }
 
-/* ---------- 18. 📱 SMS BROADCAST ---------- */
+/* ---------- 18. SMS BROADCAST ---------- */
 const SMS_CTX = { audience: null, selected: false };
 let SMS_POPUP_TIMEOUT = null;
 
@@ -1842,11 +1867,10 @@ function exportCSV(rows, filename) {
     showToast(`⬇️ Exported ${rows.length} rows`, 'success', 2400);
 }
 
-/* ---------- 21. REALTIME (✅ QUICK PAY FIX) ---------- */
+/* ---------- 21. REALTIME ---------- */
 function subscribeRealtime() {
     if (!sb) return;
     try {
-        // Chat
         const chatChannel = sb.channel('chat_live')
             .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, payload => {
                 State.chat.push(payload.new);
@@ -1861,7 +1885,6 @@ function subscribeRealtime() {
             });
         State.channels.push(chatChannel);
 
-        // ✅ NEW: businesses — auto-refresh when a business is added/approved/edited
         const bizChannel = sb.channel('admin_businesses_live')
             .on('postgres_changes', { event: '*', schema: 'public', table: 'businesses' }, async () => {
                 State.businesses = await fetchBusinesses();
@@ -1873,7 +1896,6 @@ function subscribeRealtime() {
             .subscribe();
         State.channels.push(bizChannel);
 
-        // ✅ NEW: pending items — auto-update approvals count
         const pendingChannel = sb.channel('admin_pending_live')
             .on('postgres_changes', { event: '*', schema: 'public', table: 'pending_items' }, async () => {
                 State.pendingItems = await fetchPendingItems();
@@ -1883,7 +1905,6 @@ function subscribeRealtime() {
             .subscribe();
         State.channels.push(pendingChannel);
 
-        // SMS realtime — admin sees the same pop-up users get
         const smsChannel = sb.channel('sms_live')
             .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcast_sms' }, payload => {
                 const b = payload.new;
@@ -2078,6 +2099,12 @@ function wireEvents() {
             }
         });
     });
+
+    // ✅ Edit Biz product actions + agent selector
+    on('ebAddProduct', 'click', addProductRow);
+    on('ebSave', 'click', saveEditBiz);
+    on('ebDelete', 'click', deleteEditBiz);
+    on('ebReload', 'click', () => location.reload());
 }
 
 /* ---------- 25. BOOT ---------- */
